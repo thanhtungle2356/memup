@@ -1,4 +1,5 @@
 pub mod enrichment;
+pub mod generator;
 pub mod labeling;
 
 pub const LEXICOGRAPHER_SYSTEM_PROMPT: &str = "\
