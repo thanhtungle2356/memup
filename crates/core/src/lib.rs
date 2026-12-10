@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod db;
+pub mod importers;
 pub mod llm;
 pub mod models;
 pub mod seed;
