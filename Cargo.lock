@@ -2313,6 +2313,8 @@ dependencies = [
  "base64 0.22.1",
  "bson",
  "chrono",
+ "chrono-tz",
+ "futures",
  "memup-core",
  "mongodb",
  "serde",

@@ -1,8 +1,13 @@
 use anyhow::Result;
 use memup_core::{
-    config::AppConfig, db, llm::router::LlmRouter, seed::patterns::ensure_patterns_seeded,
+    config::AppConfig, db, llm::router::LlmRouter, models::AppSettings,
+    seed::patterns::ensure_patterns_seeded,
 };
-use server::{auth::BasicAuthConfig, build_router};
+use server::{
+    auth::BasicAuthConfig,
+    build_router,
+    service::{AppService, MongoAppService},
+};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,12 +26,20 @@ async fn main() -> Result<()> {
     ensure_patterns_seeded(&database).await?;
 
     let llm = Arc::new(LlmRouter::from_config(&cfg)?);
+    let default_settings = AppSettings::from_config_defaults(&cfg);
+    let svc: Arc<dyn AppService> = Arc::new(MongoAppService::new(
+        database,
+        llm.clone(),
+        cfg.app_timezone,
+        default_settings,
+    ));
+
     let auth = BasicAuthConfig {
         user: cfg.app_user.clone(),
         password: cfg.app_password.clone(),
     };
     let web_dir = PathBuf::from("web");
-    let app = build_router(auth, llm, web_dir);
+    let app = build_router(auth, llm, svc, web_dir);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], cfg.port));
     info!(%addr, "memup server listening");

@@ -1,0 +1,154 @@
+use crate::error::ApiError;
+use crate::service::{
+    AppService, CreateWordRequest, ListWordsQuery, ListWordsResponse, PatchWordRequest,
+    SettingsPayload, TodayWordsResponse, WordDto,
+};
+use axum::{
+    extract::{Path, Query, State},
+    http::StatusCode,
+    Json,
+};
+use memup_core::{
+    models::Pattern,
+    services::{
+        enrichment::EnrichReport,
+        generator::{AcceptReport, GeneratedItem},
+    },
+    taxonomy::{is_valid_topic, is_valid_track, taxonomy_payload, Cefr, TaxonomyResponse},
+};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+pub async fn get_taxonomy() -> Json<TaxonomyResponse> {
+    Json(taxonomy_payload())
+}
+
+pub async fn get_today_words(
+    State(svc): State<Arc<dyn AppService>>,
+) -> Result<Json<TodayWordsResponse>, ApiError> {
+    Ok(Json(svc.today_words().await?))
+}
+
+pub async fn list_words(
+    State(svc): State<Arc<dyn AppService>>,
+    Query(query): Query<ListWordsQuery>,
+) -> Result<Json<ListWordsResponse>, ApiError> {
+    Ok(Json(svc.list_words(query).await?))
+}
+
+pub async fn create_word(
+    State(svc): State<Arc<dyn AppService>>,
+    Json(req): Json<CreateWordRequest>,
+) -> Result<(StatusCode, Json<WordDto>), ApiError> {
+    let created = svc.create_word(req).await?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+pub async fn patch_word(
+    State(svc): State<Arc<dyn AppService>>,
+    Path(id): Path<String>,
+    Json(req): Json<PatchWordRequest>,
+) -> Result<Json<WordDto>, ApiError> {
+    Ok(Json(svc.patch_word(&id, req).await?))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EnrichWordsRequest {
+    pub ids: Vec<String>,
+}
+
+pub async fn enrich_words(
+    State(svc): State<Arc<dyn AppService>>,
+    Json(req): Json<EnrichWordsRequest>,
+) -> Result<Json<EnrichReport>, ApiError> {
+    if req.ids.is_empty() {
+        return Err(ApiError::BadRequest("ids must not be empty".to_string()));
+    }
+    Ok(Json(svc.enrich_words(req.ids).await?))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GenerateRequest {
+    pub cefr: String,
+    pub track: String,
+    pub topic: String,
+    pub count: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GenerateResponse {
+    pub items: Vec<GeneratedItem>,
+}
+
+pub async fn post_generate(
+    State(svc): State<Arc<dyn AppService>>,
+    Json(req): Json<GenerateRequest>,
+) -> Result<Json<GenerateResponse>, ApiError> {
+    let cefr = Cefr::parse(&req.cefr)
+        .ok_or_else(|| ApiError::BadRequest(format!("invalid cefr '{}'", req.cefr)))?;
+    let track = req.track.trim().to_ascii_lowercase();
+    if !is_valid_track(&track) {
+        return Err(ApiError::BadRequest(format!(
+            "invalid track '{}'",
+            req.track
+        )));
+    }
+    let topic = req.topic.trim().to_ascii_lowercase();
+    if !is_valid_topic(&topic) {
+        return Err(ApiError::BadRequest(format!(
+            "invalid topic '{}'",
+            req.topic
+        )));
+    }
+    let count = req.count.unwrap_or(10);
+    if !(5..=20).contains(&count) {
+        return Err(ApiError::BadRequest(
+            "count must be between 5 and 20".to_string(),
+        ));
+    }
+
+    let items = svc.generate(cefr, track, topic, count).await?;
+    Ok(Json(GenerateResponse { items }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AcceptGeneratedRequest {
+    pub items: Vec<GeneratedItem>,
+    #[serde(default)]
+    pub set_focus: bool,
+}
+
+pub async fn post_generate_accept(
+    State(svc): State<Arc<dyn AppService>>,
+    Json(req): Json<AcceptGeneratedRequest>,
+) -> Result<Json<AcceptReport>, ApiError> {
+    if req.items.is_empty() {
+        return Err(ApiError::BadRequest("items must not be empty".to_string()));
+    }
+    Ok(Json(svc.accept_generated(req.items, req.set_focus).await?))
+}
+
+#[derive(Debug, Serialize)]
+pub struct PatternsResponse {
+    pub items: Vec<Pattern>,
+}
+
+pub async fn get_patterns(
+    State(svc): State<Arc<dyn AppService>>,
+) -> Result<Json<PatternsResponse>, ApiError> {
+    let items = svc.list_patterns().await?;
+    Ok(Json(PatternsResponse { items }))
+}
+
+pub async fn get_settings(
+    State(svc): State<Arc<dyn AppService>>,
+) -> Result<Json<SettingsPayload>, ApiError> {
+    Ok(Json(svc.get_settings().await?))
+}
+
+pub async fn put_settings(
+    State(svc): State<Arc<dyn AppService>>,
+    Json(req): Json<SettingsPayload>,
+) -> Result<Json<SettingsPayload>, ApiError> {
+    Ok(Json(svc.put_settings(req).await?))
+}
