@@ -31,18 +31,30 @@ cargo test --workspace
 cargo run -p server
 ```
 
-## Thứ tự chạy CLI lần đầu
+## Thứ tự chạy CLI & câu lệnh seed dữ liệu
 
 1. Tải các trang JSON từ Memrise (DevTools → Network → Copy as cURL, tăng `offset` mỗi lần 100 tới khi `hasMorePages: false`) vào `dumps/memrise/` theo tên `<cefr>-<nn>.json` (ví dụ `a1-01.json` … `a1-09.json`).
-2. Chạy lần lượt:
+2. Chạy lần lượt các lệnh seed & import:
 
 ```bash
+# 1. Seed 12 mẫu câu nền (level 1, A1-A2)
 cargo run -p cli -- seed-patterns
+
+# 2. Import từ vựng Memrise từ dumps/memrise/ (chạy trước PREP để ưu tiên cấp độ & audio)
 cargo run -p cli -- import-memrise --dir dumps/memrise --dry-run
 cargo run -p cli -- import-memrise --dir dumps/memrise
+
+# 3. Import ~1000 từ thông dụng từ PREP (không ghi đè từ đã có)
 cargo run -p cli -- import-prepedu --dry-run
 cargo run -p cli -- import-prepedu
-cargo run -p cli -- label    # chạy lại cho tới khi remaining=0
+# Hoặc import từ file HTML đã lưu sẵn:
+# cargo run -p cli -- import-prepedu --file path/to/prepedu.html
+
+# 4. Gán nhãn CEFR, track, chủ đề bằng AI (lô 50 từ, chạy lại tới khi remaining=0)
+cargo run -p cli -- label
+# Tuỳ chọn lọc theo nguồn hoặc giới hạn số từ:
+# cargo run -p cli -- label --source memrise --limit 500
+# cargo run -p cli -- label --source prepedu --limit 1000
 ```
 
 ## Triển khai 0đ (MongoDB Atlas + Render)
