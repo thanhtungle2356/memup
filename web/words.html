@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kho từ — memup</title>
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+  <header class="topbar" id="app-nav"></header>
+  <main class="container">
+    <h1 style="margin:0 0 12px;font-size:1.4rem">Kho từ vựng</h1>
+
+    <div class="stats-strip" id="cefr-stats"></div>
+    <div id="status-area"></div>
+
+    <section class="card">
+      <form id="filter-form" class="form-grid">
+        <div class="field">
+          <label for="f-q">Tìm kiếm</label>
+          <input id="f-q" type="search" placeholder="Từ, nghĩa..." />
+        </div>
+        <div class="field">
+          <label for="f-source">Nguồn</label>
+          <select id="f-source">
+            <option value="">Tất cả nguồn</option>
+            <option value="memrise">memrise</option>
+            <option value="prepedu">prepedu</option>
+            <option value="ai_generated">ai_generated</option>
+            <option value="manual">manual</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="f-status">Trạng thái</label>
+          <select id="f-status">
+            <option value="">Tất cả</option>
+            <option value="queued">queued</option>
+            <option value="known">known</option>
+            <option value="skip">skip</option>
+            <option value="learning">learning</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="f-cefr">CEFR</label>
+          <select id="f-cefr">
+            <option value="">Tất cả CEFR</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="f-track">Track</label>
+          <select id="f-track">
+            <option value="">Tất cả track</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="f-topic">Chủ đề</label>
+          <select id="f-topic">
+            <option value="">Tất cả chủ đề</option>
+          </select>
+        </div>
+      </form>
+    </section>
+
+    <details class="card">
+      <summary style="font-weight:700;cursor:pointer">+ Thêm từ thủ công</summary>
+      <form id="add-word-form" class="form-grid" style="margin-top:12px">
+        <div class="field">
+          <label for="add-word">Từ tiếng Anh *</label>
+          <input id="add-word" type="text" required placeholder="ví dụ: itinerary" />
+        </div>
+        <div class="field">
+          <label for="add-meaning">Nghĩa tiếng Việt</label>
+          <input id="add-meaning" type="text" placeholder="lịch trình" />
+        </div>
+        <div class="field">
+          <label for="add-ipa">IPA</label>
+          <input id="add-ipa" type="text" placeholder="/aɪˈtɪnəreri/" />
+        </div>
+        <div class="field">
+          <label for="add-cefr">CEFR</label>
+          <select id="add-cefr">
+            <option value="">Tự động gán</option>
+            <option value="A1">A1</option>
+            <option value="A2">A2</option>
+            <option value="B1">B1</option>
+            <option value="B2">B2</option>
+            <option value="C1">C1</option>
+            <option value="C2">C2</option>
+          </select>
+        </div>
+        <div class="field" style="justify-content:flex-end">
+          <button type="submit" class="btn btn-primary">Thêm từ</button>
+        </div>
+      </form>
+    </details>
+
+    <section class="card">
+      <div id="words-list"></div>
+      <div class="pagination">
+        <button id="prev-page" class="btn btn-secondary btn-sm">← Trước</button>
+        <span id="page-info" class="muted"></span>
+        <button id="next-page" class="btn btn-secondary btn-sm">Sau →</button>
+      </div>
+    </section>
+  </main>
+  <script src="/app.js"></script>
+  <script>initWordsPage();</script>
+</body>
+</html>

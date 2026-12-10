@@ -1,0 +1,76 @@
+# memup — English Daily (Sprint 0 & 1)
+
+Web app cá nhân luyện tiếng Anh hằng ngày, chạy trên một service Rust (`axum`) duy nhất kèm MongoDB Atlas M0 (free), Gemini/Groq API (free tier) và giao diện HTML/CSS/JS thuần (không cần bước build frontend).
+
+## Cấu trúc dự án
+
+- `crates/core` — Logic nghiệp vụ, model MongoDB, taxonomy (CEFR / track / 19 chủ đề / stopword), lớp LLM (`GeminiProvider`, `GroqProvider`, `LlmRouter`), importer (PREP, Memrise JSON), dịch vụ gán nhãn, bổ sung lười, sinh từ AI, chọn lô từ hằng ngày.
+- `crates/server` — HTTP server Axum phục vụ `/health`, REST API `/api/...` (bảo vệ bằng HTTP Basic Auth constant-time) và static files trong `web/`.
+- `crates/cli` — CLI chạy trên máy cá nhân (`seed-patterns`, `import-prepedu`, `import-memrise`, `label`).
+- `web/` — Giao diện mobile-first (`index.html`, `words.html`, `generate.html`, `settings.html`, `app.css`, `app.js`), hỗ trợ light mode (calm teal/coral/gold) và dark mode (`prefers-color-scheme: dark`, slate/amber).
+
+## Biến môi trường
+
+Copy `.env.example` thành `.env` và điền thông tin thật (không bao giờ commit `.env` hay thư mục `dumps/`):
+
+```bash
+cp .env.example .env
+```
+
+Biến bắt buộc cho server: `MONGODB_URI`, `APP_PASSWORD`, và ít nhất một cặp `GEMINI_API_KEY` + `GEMINI_MODEL` hoặc `GROQ_API_KEY` + `GROQ_MODEL`. CLI không bắt buộc `APP_PASSWORD`.
+
+## Chạy local & kiểm thử
+
+```bash
+# Kiểm tra format, clippy và toàn bộ unit/integration test (không cần mạng hay Mongo thật)
+cargo fmt --check
+cargo clippy --workspace -- -D warnings
+cargo test --workspace
+
+# Chạy server local (cần .env hợp lệ)
+cargo run -p server
+```
+
+## Thứ tự chạy CLI lần đầu
+
+1. Tải các trang JSON từ Memrise (DevTools → Network → Copy as cURL, tăng `offset` mỗi lần 100 tới khi `hasMorePages: false`) vào `dumps/memrise/` theo tên `<cefr>-<nn>.json` (ví dụ `a1-01.json` … `a1-09.json`).
+2. Chạy lần lượt:
+
+```bash
+cargo run -p cli -- seed-patterns
+cargo run -p cli -- import-memrise --dir dumps/memrise --dry-run
+cargo run -p cli -- import-memrise --dir dumps/memrise
+cargo run -p cli -- import-prepedu --dry-run
+cargo run -p cli -- import-prepedu
+cargo run -p cli -- label    # chạy lại cho tới khi remaining=0
+```
+
+## Triển khai 0đ (MongoDB Atlas + Render)
+
+### 1. MongoDB Atlas (M0 Free)
+1. Tạo cluster **M0 (Free)**, chọn AWS region **Singapore**.
+2. **Database Access:** tạo user riêng cho app với quyền `readWrite` trên database `english_daily`.
+3. **Network Access:** thêm `0.0.0.0/0` (Render free không có IP tĩnh).
+4. Copy connection string `mongodb+srv://...` vào `MONGODB_URI`.
+
+### 2. API key LLM (Free tier)
+- **Gemini:** tạo key tại Google AI Studio, chọn model flash / flash-lite đang hỗ trợ (`GEMINI_API_KEY`, `GEMINI_MODEL`).
+- **Groq:** tạo key tại Groq Console, chọn model đang hỗ trợ (`GROQ_API_KEY`, `GROQ_MODEL`).
+
+### 3. Render (Docker Free)
+1. Push repository lên GitHub (CI tại `.github/workflows/ci.yml` sẽ tự kiểm tra).
+2. Trên Render: **New → Blueprint**, trỏ tới repo (tự đọc `render.yaml`).
+3. Điền các biến bí mật (`sync: false`) trên Render Dashboard: `MONGODB_URI`, `APP_PASSWORD`, `GEMINI_API_KEY`, `GEMINI_MODEL`, `GROQ_API_KEY`, `GROQ_MODEL`.
+4. Kiểm tra `https://<service>.onrender.com/health` trả `{"status":"ok"}`, mở `/` yêu cầu Basic Auth, và test `POST /api/dev/llm-ping`.
+5. *(Tùy chọn)* Tạo HTTP monitor miễn phí trên UptimeRobot trỏ tới `/health` mỗi 10 phút để giảm cold start.
+
+## Trạng thái hoàn thành & danh sách nghiệm thu live
+
+- **Đã hoàn thành & kiểm chứng offline (17 commit `T0.1` → `T1.9`):**
+  - Toàn bộ workspace Rust, config, MongoDB models & indexes, Axum server + Basic Auth, LLM router fallback, Dockerfile, GitHub Actions CI, `render.yaml`.
+  - Taxonomy, 12 seed patterns, PREP HTML importer, Memrise JSON importer (đã dry-run thành công với `dumps/memrise/a1-01.json`), AI labeling/enrichment/generator, chọn lô từ hằng ngày 4 tầng, toàn bộ REST API + integration tests, và 4 trang giao diện `web/`.
+- **Chờ chủ dự án nghiệm thu live (cần tài khoản/secrets thật):**
+  - Điền `.env` thật (MongoDB Atlas + Gemini/Groq keys) và chạy `cargo run -p server` + `POST /api/dev/llm-ping`.
+  - Chạy `docker build` / `docker run --env-file .env -p 8080:8080` khi máy có Docker.
+  - Chạy chuỗi CLI thật (`seed-patterns`, `import-memrise`, `import-prepedu`, `label`).
+  - Push lên GitHub để xác nhận CI xanh và kết nối Render Blueprint.

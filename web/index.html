@@ -3,10 +3,22 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>memup — English Daily</title>
+  <title>Hôm nay — memup</title>
+  <link rel="stylesheet" href="/app.css" />
 </head>
 <body>
-  <h1>memup — English Daily</h1>
-  <p>Placeholder page (Sprint 0).</p>
+  <header class="topbar" id="app-nav"></header>
+  <main class="container">
+    <section class="hero">
+      <div class="hero-eyebrow">Lộ trình đang học</div>
+      <h1 id="learning-path">Đang tải...</h1>
+      <div class="hero-meta" id="today-date"></div>
+    </section>
+
+    <div id="status-area"></div>
+    <section id="today-list" aria-live="polite"></section>
+  </main>
+  <script src="/app.js"></script>
+  <script>initTodayPage();</script>
 </body>
 </html>

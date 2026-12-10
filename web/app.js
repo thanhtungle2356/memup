@@ -1,0 +1,688 @@
+/* Shared client utilities for memup (English Daily) — vanilla JS, zero dependencies. */
+
+let _taxonomyCache = null;
+
+async function apiFetch(path, options = {}) {
+  const slowTimer = options.onSlow
+    ? setTimeout(() => options.onSlow(), 3000)
+    : null;
+
+  try {
+    const headers = Object.assign(
+      { Accept: "application/json" },
+      options.body ? { "Content-Type": "application/json" } : {},
+      options.headers || {}
+    );
+
+    const resp = await fetch(path, {
+      method: options.method || "GET",
+      headers,
+      body: options.body ? JSON.stringify(options.body) : undefined,
+      credentials: "same-origin",
+    });
+
+    let data = null;
+    const ct = resp.headers.get("content-type") || "";
+    if (ct.includes("application/json")) {
+      data = await resp.json();
+    }
+
+    if (!resp.ok) {
+      const msg =
+        (data && data.error && data.error.message) ||
+        `Lỗi máy chủ (${resp.status})`;
+      throw new Error(msg);
+    }
+    return data;
+  } finally {
+    if (slowTimer) clearTimeout(slowTimer);
+  }
+}
+
+async function getTaxonomy() {
+  if (_taxonomyCache) return _taxonomyCache;
+  _taxonomyCache = await apiFetch("/api/taxonomy");
+  return _taxonomyCache;
+}
+
+function topicLabelMap(taxonomy) {
+  const map = {};
+  (taxonomy.topics || []).forEach((t) => {
+    map[t.code] = t.label_vi;
+  });
+  return map;
+}
+
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function showBanner(el, type, message, retryFn) {
+  if (!el) return;
+  if (!message) {
+    el.innerHTML = "";
+    return;
+  }
+  const cls =
+    type === "error"
+      ? "status-error"
+      : type === "warn"
+      ? "status-warn"
+      : "status-info";
+  el.innerHTML = `
+    <div class="status-banner ${cls}">
+      <span>${escapeHtml(message)}</span>
+      ${
+        retryFn
+          ? '<button class="btn btn-secondary btn-sm" id="banner-retry-btn">Thử lại</button>'
+          : ""
+      }
+    </div>
+  `;
+  if (retryFn) {
+    const btn = el.querySelector("#banner-retry-btn");
+    if (btn) btn.addEventListener("click", retryFn);
+  }
+}
+
+function renderNav(activePage) {
+  const header = document.getElementById("app-nav");
+  if (!header) return;
+  const links = [
+    { href: "/", id: "today", label: "Hôm nay" },
+    { href: "/words.html", id: "words", label: "Kho từ" },
+    { href: "/generate.html", id: "generate", label: "Sinh từ" },
+    { href: "/settings.html", id: "settings", label: "Lộ trình" },
+  ];
+  header.innerHTML = `
+    <div class="topbar-inner">
+      <a class="brand" href="/">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span>memup</span>
+      </a>
+      <nav class="nav" aria-label="Điều hướng chính">
+        ${links
+          .map(
+            (l) =>
+              `<a href="${l.href}" class="${
+                l.id === activePage ? "active" : ""
+              }">${l.label}</a>`
+          )
+          .join("")}
+      </nav>
+    </div>
+  `;
+}
+
+/* ==================== Page: Today (index.html) ==================== */
+async function initTodayPage() {
+  renderNav("today");
+  const banner = document.getElementById("status-area");
+  const listEl = document.getElementById("today-list");
+  const pathEl = document.getElementById("learning-path");
+  const dateEl = document.getElementById("today-date");
+
+  async function load() {
+    showBanner(banner, "info", "Đang tải lô từ hôm nay...");
+    try {
+      const [taxonomy, data] = await Promise.all([
+        getTaxonomy(),
+        apiFetch("/api/today/words", {
+          onSlow: () =>
+            showBanner(
+              banner,
+              "warn",
+              "Server đang thức dậy trên Render hoặc đang bổ sung từ mới — vui lòng chờ vài giây..."
+            ),
+        }),
+      ]);
+      showBanner(banner, null, "");
+
+      const labels = topicLabelMap(taxonomy);
+      const s = data.settings || {};
+      const focusText =
+        s.focus_topics && s.focus_topics.length
+          ? s.focus_topics.map((t) => labels[t] || t).join(", ")
+          : "Tất cả chủ đề";
+      pathEl.textContent = `${s.target_cefr || "A2"} · ${
+        s.track || "general"
+      } · ${focusText}`;
+      dateEl.textContent = `Ngày ${data.date || ""} · ${
+        (data.words || []).length
+      } từ mới`;
+
+      if (!data.words || data.words.length === 0) {
+        listEl.innerHTML = `
+          <div class="card empty-state">
+            <p>Chưa có từ nào cho hôm nay.</p>
+            <p>Hãy import từ bằng CLI hoặc sang trang <a href="/generate.html" style="text-decoration:underline;font-weight:700">Sinh từ</a>.</p>
+          </div>
+        `;
+        return;
+      }
+
+      listEl.innerHTML = data.words
+        .map((w) => renderWordCard(w, labels))
+        .join("");
+
+      listEl.querySelectorAll("[data-retry-enrich]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const id = btn.getAttribute("data-retry-enrich");
+          btn.disabled = true;
+          btn.textContent = "Đang bổ sung...";
+          try {
+            await apiFetch("/api/words/enrich", {
+              method: "POST",
+              body: { ids: [id] },
+            });
+            await load();
+          } catch (err) {
+            showBanner(banner, "error", `Không bổ sung được: ${err.message}`);
+            btn.disabled = false;
+            btn.textContent = "Thử lại";
+          }
+        });
+      });
+    } catch (err) {
+      showBanner(banner, "error", `Không tải được dữ liệu: ${err.message}`, load);
+    }
+  }
+
+  await load();
+}
+
+function renderWordCard(w, labels) {
+  const topicsHtml = (w.topics || [])
+    .map((t) => `<span class="badge badge-topic">${escapeHtml(labels[t] || t)}</span>`)
+    .join("");
+  const examplesHtml =
+    w.examples && w.examples.length
+      ? `<div class="examples">
+          ${w.examples
+            .map(
+              (ex) => `<div>
+                <div class="example-en">${escapeHtml(ex.en)}</div>
+                <div class="example-vi">${escapeHtml(ex.vi)}</div>
+              </div>`
+            )
+            .join("")}
+        </div>`
+      : "";
+  const collHtml =
+    w.collocations && w.collocations.length
+      ? `<div class="collocations">
+          ${w.collocations
+            .map((c) => `<span class="chip">${escapeHtml(c)}</span>`)
+            .join("")}
+        </div>`
+      : "";
+
+  const pendingHtml = !w.enriched
+    ? `<div style="margin-top:12px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <span class="badge badge-warn">Đang bổ sung</span>
+        <button class="btn btn-secondary btn-sm" data-retry-enrich="${escapeHtml(w.id)}">Thử lại</button>
+      </div>`
+    : "";
+
+  return `
+    <article class="card">
+      <div class="word-head">
+        <div>
+          <span class="word-title">${escapeHtml(w.word)}</span>
+          ${w.ipa ? `<span class="word-ipa">${escapeHtml(w.ipa)}</span>` : ""}
+        </div>
+        <div class="badges">
+          ${w.pos ? `<span class="badge">${escapeHtml(w.pos)}</span>` : ""}
+          ${w.cefr ? `<span class="badge badge-cefr">${escapeHtml(w.cefr)}</span>` : ""}
+          ${topicsHtml}
+        </div>
+      </div>
+      <div class="word-meaning">${escapeHtml(w.meaning_vi || "(Chưa có nghĩa tiếng Việt)")}</div>
+      ${
+        w.definition_en
+          ? `<div class="word-def-en">${escapeHtml(w.definition_en)}</div>`
+          : ""
+      }
+      ${examplesHtml}
+      ${collHtml}
+      ${pendingHtml}
+    </article>
+  `;
+}
+
+/* ==================== Page: Words (words.html) ==================== */
+async function initWordsPage() {
+  renderNav("words");
+  const banner = document.getElementById("status-area");
+  const statsEl = document.getElementById("cefr-stats");
+  const listEl = document.getElementById("words-list");
+  const pageInfoEl = document.getElementById("page-info");
+  const prevBtn = document.getElementById("prev-page");
+  const nextBtn = document.getElementById("next-page");
+
+  const fSearch = document.getElementById("f-q");
+  const fSource = document.getElementById("f-source");
+  const fStatus = document.getElementById("f-status");
+  const fCefr = document.getElementById("f-cefr");
+  const fTrack = document.getElementById("f-track");
+  const fTopic = document.getElementById("f-topic");
+
+  let page = 1;
+  let total = 0;
+  let pageSize = 50;
+  let taxonomy = null;
+  let labels = {};
+
+  try {
+    taxonomy = await getTaxonomy();
+    labels = topicLabelMap(taxonomy);
+    (taxonomy.cefr || []).forEach((c) => {
+      fCefr.insertAdjacentHTML("beforeend", `<option value="${c}">${c}</option>`);
+    });
+    (taxonomy.tracks || []).forEach((t) => {
+      fTrack.insertAdjacentHTML("beforeend", `<option value="${t}">${t}</option>`);
+    });
+    (taxonomy.topics || []).forEach((t) => {
+      fTopic.insertAdjacentHTML(
+        "beforeend",
+        `<option value="${t.code}">${escapeHtml(t.label_vi)}</option>`
+      );
+    });
+  } catch (err) {
+    showBanner(banner, "error", `Không tải được danh mục: ${err.message}`);
+  }
+
+  async function load() {
+    showBanner(banner, "info", "Đang tải kho từ...");
+    const params = new URLSearchParams({ page: String(page), page_size: String(pageSize) });
+    if (fSearch.value.trim()) params.set("q", fSearch.value.trim());
+    if (fSource.value) params.set("source", fSource.value);
+    if (fStatus.value) params.set("status", fStatus.value);
+    if (fCefr.value) params.set("cefr", fCefr.value);
+    if (fTrack.value) params.set("track", fTrack.value);
+    if (fTopic.value) params.set("topic", fTopic.value);
+
+    try {
+      const data = await apiFetch(`/api/words?${params.toString()}`, {
+        onSlow: () =>
+          showBanner(banner, "warn", "Server đang thức dậy trên Render, vui lòng chờ..."),
+      });
+      showBanner(banner, null, "");
+      total = data.total || 0;
+      pageSize = data.page_size || 50;
+
+      const stats = data.stats_by_cefr || {};
+      statsEl.innerHTML = ["A1", "A2", "B1", "B2", "C1", "C2"]
+        .map(
+          (lvl) =>
+            `<div class="stat-pill"><span>${lvl}</span><strong>${stats[lvl] || 0}</strong></div>`
+        )
+        .join("");
+
+      if (!data.items || data.items.length === 0) {
+        listEl.innerHTML = `<div class="empty-state">Không tìm thấy từ nào khớp bộ lọc.</div>`;
+      } else {
+        listEl.innerHTML = data.items
+          .map((w) => {
+            const nextStatus = w.status === "skip" ? "queued" : "skip";
+            const toggleLabel = w.status === "skip" ? "Bật học (queued)" : "Bỏ qua (skip)";
+            const cefrOpts = ["", "A1", "A2", "B1", "B2", "C1", "C2"]
+              .map(
+                (c) =>
+                  `<option value="${c}" ${w.cefr === c ? "selected" : ""}>${c || "CEFR?"}</option>`
+              )
+              .join("");
+            const topicText = (w.topics || [])
+              .map((t) => labels[t] || t)
+              .join(", ");
+            return `
+              <div class="word-row" data-id="${escapeHtml(w.id)}">
+                <div>
+                  <div>
+                    <strong>${escapeHtml(w.word)}</strong>
+                    ${w.ipa ? `<span class="word-ipa">${escapeHtml(w.ipa)}</span>` : ""}
+                  </div>
+                  <div class="muted" style="font-size:0.88rem">
+                    ${escapeHtml(w.meaning_vi || w.definition_en || "")}
+                  </div>
+                  <div class="badges" style="margin-top:6px">
+                    <span class="badge">${escapeHtml(w.source)}</span>
+                    <span class="badge ${w.status === "skip" ? "badge-warn" : "badge-topic"}">${escapeHtml(w.status)}</span>
+                    ${topicText ? `<span class="badge">${escapeHtml(topicText)}</span>` : ""}
+                  </div>
+                </div>
+                <div class="word-row-actions">
+                  <select class="quick-cefr" aria-label="Sửa CEFR">${cefrOpts}</select>
+                  <button class="btn btn-secondary btn-sm toggle-status" data-next="${nextStatus}">
+                    ${toggleLabel}
+                  </button>
+                </div>
+              </div>
+            `;
+          })
+          .join("");
+
+        listEl.querySelectorAll(".toggle-status").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            const row = btn.closest(".word-row");
+            const id = row.getAttribute("data-id");
+            const next = btn.getAttribute("data-next");
+            btn.disabled = true;
+            try {
+              await apiFetch(`/api/words/${encodeURIComponent(id)}`, {
+                method: "PATCH",
+                body: { status: next },
+              });
+              await load();
+            } catch (err) {
+              showBanner(banner, "error", `Không cập nhật được trạng thái: ${err.message}`);
+              btn.disabled = false;
+            }
+          });
+        });
+
+        listEl.querySelectorAll(".quick-cefr").forEach((sel) => {
+          sel.addEventListener("change", async () => {
+            if (!sel.value) return;
+            const row = sel.closest(".word-row");
+            const id = row.getAttribute("data-id");
+            sel.disabled = true;
+            try {
+              await apiFetch(`/api/words/${encodeURIComponent(id)}`, {
+                method: "PATCH",
+                body: { cefr: sel.value },
+              });
+              await load();
+            } catch (err) {
+              showBanner(banner, "error", `Không cập nhật được CEFR: ${err.message}`);
+              sel.disabled = false;
+            }
+          });
+        });
+      }
+
+      const maxPage = Math.max(1, Math.ceil(total / pageSize));
+      pageInfoEl.textContent = `Trang ${page} / ${maxPage} (${total} từ)`;
+      prevBtn.disabled = page <= 1;
+      nextBtn.disabled = page >= maxPage;
+    } catch (err) {
+      showBanner(banner, "error", `Không tải được kho từ: ${err.message}`, load);
+    }
+  }
+
+  document.getElementById("filter-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    page = 1;
+    load();
+  });
+
+  [fSource, fStatus, fCefr, fTrack, fTopic].forEach((el) =>
+    el.addEventListener("change", () => {
+      page = 1;
+      load();
+    })
+  );
+
+  prevBtn.addEventListener("click", () => {
+    if (page > 1) {
+      page -= 1;
+      load();
+    }
+  });
+  nextBtn.addEventListener("click", () => {
+    page += 1;
+    load();
+  });
+
+  const addForm = document.getElementById("add-word-form");
+  addForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const word = document.getElementById("add-word").value.trim();
+    const meaning_vi = document.getElementById("add-meaning").value.trim() || null;
+    const ipa = document.getElementById("add-ipa").value.trim() || null;
+    const cefr = document.getElementById("add-cefr").value || null;
+    if (!word) return;
+    showBanner(banner, "info", "Đang thêm từ mới...");
+    try {
+      await apiFetch("/api/words", {
+        method: "POST",
+        body: { word, meaning_vi, ipa, cefr },
+      });
+      addForm.reset();
+      showBanner(banner, "info", `Đã thêm từ "${word}".`);
+      await load();
+    } catch (err) {
+      showBanner(banner, "error", `Không thêm được từ: ${err.message}`);
+    }
+  });
+
+  await load();
+}
+
+/* ==================== Page: Generate (generate.html) ==================== */
+async function initGeneratePage() {
+  renderNav("generate");
+  const banner = document.getElementById("status-area");
+  const gCefr = document.getElementById("g-cefr");
+  const gTrack = document.getElementById("g-track");
+  const gTopic = document.getElementById("g-topic");
+  const gCount = document.getElementById("g-count");
+  const resultsWrap = document.getElementById("gen-results-wrap");
+  const resultsList = document.getElementById("gen-results-list");
+  const setFocusEl = document.getElementById("g-set-focus");
+  const acceptBtn = document.getElementById("accept-btn");
+
+  let lastItems = [];
+
+  try {
+    const taxonomy = await getTaxonomy();
+    (taxonomy.cefr || []).forEach((c) => {
+      gCefr.insertAdjacentHTML(
+        "beforeend",
+        `<option value="${c}" ${c === "A2" ? "selected" : ""}>${c}</option>`
+      );
+    });
+    (taxonomy.tracks || []).forEach((t) => {
+      gTrack.insertAdjacentHTML("beforeend", `<option value="${t}">${t}</option>`);
+    });
+    (taxonomy.topics || []).forEach((t) => {
+      gTopic.insertAdjacentHTML(
+        "beforeend",
+        `<option value="${t.code}">${escapeHtml(t.label_vi)}</option>`
+      );
+    });
+  } catch (err) {
+    showBanner(banner, "error", `Không tải được danh mục: ${err.message}`);
+  }
+
+  document.getElementById("generate-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const btn = document.getElementById("generate-btn");
+    btn.disabled = true;
+    showBanner(banner, "info", "AI đang gợi ý từ mới...");
+    try {
+      const data = await apiFetch("/api/generate", {
+        method: "POST",
+        body: {
+          cefr: gCefr.value,
+          track: gTrack.value,
+          topic: gTopic.value,
+          count: Number(gCount.value) || 10,
+        },
+        onSlow: () =>
+          showBanner(banner, "warn", "AI đang xử lý (có thể mất 10–25 giây)..."),
+      });
+      lastItems = data.items || [];
+      showBanner(banner, null, "");
+
+      if (lastItems.length === 0) {
+        resultsWrap.hidden = true;
+        showBanner(banner, "warn", "Không có từ mới nào (có thể các từ gợi ý đã trùng kho).");
+        return;
+      }
+
+      resultsWrap.hidden = false;
+      resultsList.innerHTML = lastItems
+        .map(
+          (item, idx) => `
+          <article class="card gen-item">
+            <input type="checkbox" class="gen-check" data-idx="${idx}" checked />
+            <div style="flex:1">
+              <div class="word-head">
+                <div>
+                  <span class="word-title">${escapeHtml(item.word)}</span>
+                  <span class="word-ipa">${escapeHtml(item.ipa)}</span>
+                </div>
+                <div class="badges">
+                  <span class="badge">${escapeHtml(item.pos)}</span>
+                  <span class="badge badge-cefr">${escapeHtml(item.cefr)}</span>
+                </div>
+              </div>
+              <div class="word-meaning">${escapeHtml(item.meaning_vi)}</div>
+              ${
+                item.examples && item.examples.length
+                  ? `<div class="examples">
+                      ${item.examples
+                        .map(
+                          (ex) => `<div>
+                            <div class="example-en">${escapeHtml(ex.en)}</div>
+                            <div class="example-vi">${escapeHtml(ex.vi)}</div>
+                          </div>`
+                        )
+                        .join("")}
+                    </div>`
+                  : ""
+              }
+            </div>
+          </article>
+        `
+        )
+        .join("");
+    } catch (err) {
+      showBanner(banner, "error", `Sinh từ thất bại: ${err.message}`);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  acceptBtn.addEventListener("click", async () => {
+    const selected = [];
+    resultsList.querySelectorAll(".gen-check:checked").forEach((cb) => {
+      const idx = Number(cb.getAttribute("data-idx"));
+      if (lastItems[idx]) selected.push(lastItems[idx]);
+    });
+    if (selected.length === 0) {
+      showBanner(banner, "warn", "Hãy chọn ít nhất 1 từ để lưu.");
+      return;
+    }
+    acceptBtn.disabled = true;
+    showBanner(banner, "info", "Đang lưu các từ đã chọn...");
+    try {
+      const res = await apiFetch("/api/generate/accept", {
+        method: "POST",
+        body: { items: selected, set_focus: setFocusEl.checked },
+      });
+      showBanner(
+        banner,
+        "info",
+        `Đã lưu ${res.inserted} từ mới (bỏ qua ${res.skipped_duplicates} từ trùng).`
+      );
+      resultsWrap.hidden = true;
+      lastItems = [];
+    } catch (err) {
+      showBanner(banner, "error", `Không lưu được từ: ${err.message}`);
+    } finally {
+      acceptBtn.disabled = false;
+    }
+  });
+}
+
+/* ==================== Page: Settings (settings.html) ==================== */
+async function initSettingsPage() {
+  renderNav("settings");
+  const banner = document.getElementById("status-area");
+  const sDaily = document.getElementById("s-daily");
+  const sCefr = document.getElementById("s-cefr");
+  const sTrack = document.getElementById("s-track");
+  const topicsWrap = document.getElementById("s-topics");
+
+  async function load() {
+    showBanner(banner, "info", "Đang tải lộ trình học...");
+    try {
+      const [taxonomy, settings] = await Promise.all([
+        getTaxonomy(),
+        apiFetch("/api/settings", {
+          onSlow: () =>
+            showBanner(banner, "warn", "Server đang thức dậy trên Render, vui lòng chờ..."),
+        }),
+      ]);
+      showBanner(banner, null, "");
+
+      sDaily.value = settings.daily_new_words || 10;
+      sCefr.innerHTML = (taxonomy.cefr || [])
+        .map(
+          (c) =>
+            `<option value="${c}" ${c === settings.target_cefr ? "selected" : ""}>${c}</option>`
+        )
+        .join("");
+      sTrack.innerHTML = (taxonomy.tracks || [])
+        .map(
+          (t) =>
+            `<option value="${t}" ${t === settings.track ? "selected" : ""}>${t}</option>`
+        )
+        .join("");
+
+      const focusSet = new Set(settings.focus_topics || []);
+      topicsWrap.innerHTML = (taxonomy.topics || [])
+        .map(
+          (t) => `
+          <label class="topic-toggle">
+            <input type="checkbox" value="${t.code}" ${focusSet.has(t.code) ? "checked" : ""} />
+            <span>${escapeHtml(t.label_vi)}</span>
+          </label>
+        `
+        )
+        .join("");
+    } catch (err) {
+      showBanner(banner, "error", `Không tải được cài đặt: ${err.message}`, load);
+    }
+  }
+
+  document.getElementById("settings-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const btn = document.getElementById("save-settings-btn");
+    btn.disabled = true;
+    const focus_topics = Array.from(
+      topicsWrap.querySelectorAll("input[type='checkbox']:checked")
+    ).map((cb) => cb.value);
+
+    showBanner(banner, "info", "Đang lưu lộ trình...");
+    try {
+      await apiFetch("/api/settings", {
+        method: "PUT",
+        body: {
+          daily_new_words: Number(sDaily.value) || 10,
+          target_cefr: sCefr.value,
+          track: sTrack.value,
+          focus_topics,
+        },
+      });
+      showBanner(
+        banner,
+        "info",
+        "Đã lưu lộ trình học! Lộ trình mới sẽ áp dụng cho lô từ tiếp theo."
+      );
+    } catch (err) {
+      showBanner(banner, "error", `Không lưu được cài đặt: ${err.message}`);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  await load();
+}

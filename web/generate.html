@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sinh từ — memup</title>
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+  <header class="topbar" id="app-nav"></header>
+  <main class="container">
+    <h1 style="margin:0 0 12px;font-size:1.4rem">Sinh từ mới bằng AI</h1>
+    <div id="status-area"></div>
+
+    <section class="card">
+      <form id="generate-form" class="form-grid">
+        <div class="field">
+          <label for="g-cefr">Cấp độ CEFR</label>
+          <select id="g-cefr"></select>
+        </div>
+        <div class="field">
+          <label for="g-track">Track</label>
+          <select id="g-track"></select>
+        </div>
+        <div class="field">
+          <label for="g-topic">Chủ đề</label>
+          <select id="g-topic"></select>
+        </div>
+        <div class="field">
+          <label for="g-count">Số lượng (5–20)</label>
+          <input id="g-count" type="number" min="5" max="20" value="10" />
+        </div>
+        <div class="field" style="justify-content:flex-end">
+          <button id="generate-btn" type="submit" class="btn btn-primary">Gợi ý từ</button>
+        </div>
+      </form>
+    </section>
+
+    <section id="gen-results-wrap" hidden>
+      <div class="card" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px">
+        <label class="topic-toggle">
+          <input id="g-set-focus" type="checkbox" />
+          <span>Thêm vào chủ đề ưu tiên</span>
+        </label>
+        <button id="accept-btn" class="btn btn-primary">Lưu từ đã chọn</button>
+      </div>
+      <div id="gen-results-list"></div>
+    </section>
+  </main>
+  <script src="/app.js"></script>
+  <script>initGeneratePage();</script>
+</body>
+</html>
