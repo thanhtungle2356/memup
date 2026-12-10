@@ -1,0 +1,40 @@
+services:
+  - type: web
+    name: memup-english-daily
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: "8080"
+      - key: APP_USER
+        value: me
+      - key: APP_PASSWORD
+        sync: false
+      - key: RUST_LOG
+        value: info
+      - key: APP_TIMEZONE
+        value: Asia/Ho_Chi_Minh
+      - key: MONGODB_URI
+        sync: false
+      - key: MONGODB_DB
+        value: english_daily
+      - key: LLM_PRIMARY
+        value: gemini
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_MODEL
+        sync: false
+      - key: LLM_TIMEOUT_SECS
+        value: "40"
+      - key: DAILY_NEW_WORDS
+        value: "10"
+      - key: DEFAULT_TARGET_CEFR
+        value: A2
+      - key: DEFAULT_TRACK
+        value: general
