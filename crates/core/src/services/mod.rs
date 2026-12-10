@@ -1,3 +1,4 @@
+pub mod enrichment;
 pub mod labeling;
 
 pub const LEXICOGRAPHER_SYSTEM_PROMPT: &str = "\
