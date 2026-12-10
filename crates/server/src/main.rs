@@ -1,3 +1,31 @@
-fn main() {
-    println!("memup server placeholder");
+use anyhow::Result;
+use memup_core::{config::AppConfig, db};
+use server::{auth::BasicAuthConfig, build_router};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use tracing::info;
+use tracing_subscriber::{fmt, EnvFilter};
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cfg = AppConfig::from_env()?;
+
+    let filter = EnvFilter::try_new(&cfg.rust_log).unwrap_or_else(|_| EnvFilter::new("info"));
+    fmt().with_env_filter(filter).init();
+
+    let database = db::connect(&cfg).await?;
+    db::ensure_indexes(&database).await?;
+
+    let auth = BasicAuthConfig {
+        user: cfg.app_user.clone(),
+        password: cfg.app_password.clone(),
+    };
+    let web_dir = PathBuf::from("web");
+    let app = build_router(auth, web_dir);
+
+    let addr = SocketAddr::from(([0, 0, 0, 0], cfg.port));
+    info!(%addr, "memup server listening");
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    axum::serve(listener, app).await?;
+    Ok(())
 }
