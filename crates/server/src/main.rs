@@ -1,8 +1,9 @@
 use anyhow::Result;
-use memup_core::{config::AppConfig, db};
+use memup_core::{config::AppConfig, db, llm::router::LlmRouter};
 use server::{auth::BasicAuthConfig, build_router};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use tracing::info;
 use tracing_subscriber::{fmt, EnvFilter};
 
@@ -16,12 +17,13 @@ async fn main() -> Result<()> {
     let database = db::connect(&cfg).await?;
     db::ensure_indexes(&database).await?;
 
+    let llm = Arc::new(LlmRouter::from_config(&cfg)?);
     let auth = BasicAuthConfig {
         user: cfg.app_user.clone(),
         password: cfg.app_password.clone(),
     };
     let web_dir = PathBuf::from("web");
-    let app = build_router(auth, web_dir);
+    let app = build_router(auth, llm, web_dir);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], cfg.port));
     info!(%addr, "memup server listening");
