@@ -6,4 +6,5 @@ pub mod importers;
 pub mod llm;
 pub mod models;
 pub mod seed;
+pub mod services;
 pub mod taxonomy;

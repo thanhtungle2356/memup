@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use memup_core::{
     config::AppConfig,
@@ -9,7 +9,10 @@ use memup_core::{
             fetch_prepedu_html, import_prepedu_rows, parse_prepedu_html, DEFAULT_PREPEDU_URL,
         },
     },
+    llm::router::LlmRouter,
+    models::WordSource,
     seed::patterns::seed_patterns,
+    services::labeling::run_cli_labeling,
 };
 use std::path::PathBuf;
 use tracing_subscriber::{fmt, EnvFilter};
@@ -47,6 +50,16 @@ enum Commands {
         /// Parse and print report without writing to MongoDB
         #[arg(long)]
         dry_run: bool,
+    },
+
+    /// Bulk-label unlabeled words with CEFR, tracks, and topics using LLM
+    Label {
+        /// Maximum number of words to process in this run
+        #[arg(long, default_value_t = 1000)]
+        limit: usize,
+        /// Optional source filter: prepedu | memrise
+        #[arg(long)]
+        source: Option<String>,
     },
 }
 
@@ -120,6 +133,28 @@ async fn main() -> Result<()> {
                     println!("  WARN: {w}");
                 }
             }
+        }
+        Commands::Label { limit, source } => {
+            let source_filter = match source {
+                Some(ref s) => match WordSource::parse(s) {
+                    Some(parsed) => Some(parsed),
+                    None => bail!("invalid --source '{s}'; expected prepedu or memrise"),
+                },
+                None => None,
+            };
+            let cfg = AppConfig::from_env_cli(true)?;
+            let database = db::connect(&cfg).await?;
+            db::ensure_indexes(&database).await?;
+            let llm = LlmRouter::from_config(&cfg)?;
+            let report = run_cli_labeling(&database, &llm, limit, source_filter, 5).await?;
+            println!(
+                "Labeling finished: requested={} labeled={} skipped={} remaining={} rate_limited={}",
+                report.requested,
+                report.labeled,
+                report.skipped,
+                report.remaining,
+                report.rate_limited
+            );
         }
     }
     Ok(())
