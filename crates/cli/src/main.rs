@@ -3,8 +3,11 @@ use clap::{Parser, Subcommand};
 use memup_core::{
     config::AppConfig,
     db,
-    importers::prepedu::{
-        fetch_prepedu_html, import_prepedu_rows, parse_prepedu_html, DEFAULT_PREPEDU_URL,
+    importers::{
+        memrise::{import_memrise_loaded, load_memrise_dir},
+        prepedu::{
+            fetch_prepedu_html, import_prepedu_rows, parse_prepedu_html, DEFAULT_PREPEDU_URL,
+        },
     },
     seed::patterns::seed_patterns,
 };
@@ -31,6 +34,16 @@ enum Commands {
         /// Local saved HTML file (overrides --url)
         #[arg(long)]
         file: Option<PathBuf>,
+        /// Parse and print report without writing to MongoDB
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Import Memrise progress JSON dumps from a local directory
+    ImportMemrise {
+        /// Directory containing <cefr>-<nn>.json files
+        #[arg(long, default_value = "dumps/memrise")]
+        dir: PathBuf,
         /// Parse and print report without writing to MongoDB
         #[arg(long)]
         dry_run: bool,
@@ -78,6 +91,35 @@ async fn main() -> Result<()> {
                 "PREP import complete: total={} inserted={} already_exists={} skip={}",
                 report.total_rows, report.inserted, report.already_exists, report.skipped_stopwords
             );
+        }
+        Commands::ImportMemrise { dir, dry_run } => {
+            let loaded = load_memrise_dir(&dir)?;
+            let report = if dry_run {
+                import_memrise_loaded(None, &loaded, true).await?
+            } else {
+                let cfg = AppConfig::from_env_cli(false)?;
+                let database = db::connect(&cfg).await?;
+                db::ensure_indexes(&database).await?;
+                import_memrise_loaded(Some(&database), &loaded, false).await?
+            };
+
+            for skipped in &report.skipped_files {
+                println!("WARN: skipped unrecognized file: {skipped}");
+            }
+            for lvl in &report.levels {
+                println!(
+                    "{}: total={} new={} merged={} known={} skip={}",
+                    lvl.cefr,
+                    lvl.total_entries,
+                    lvl.inserted,
+                    lvl.merged,
+                    lvl.known,
+                    lvl.skipped_stopwords
+                );
+                for w in &lvl.warnings {
+                    println!("  WARN: {w}");
+                }
+            }
         }
     }
     Ok(())
