@@ -1,5 +1,7 @@
 use anyhow::Result;
-use memup_core::{config::AppConfig, db, llm::router::LlmRouter};
+use memup_core::{
+    config::AppConfig, db, llm::router::LlmRouter, seed::patterns::ensure_patterns_seeded,
+};
 use server::{auth::BasicAuthConfig, build_router};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -16,6 +18,7 @@ async fn main() -> Result<()> {
 
     let database = db::connect(&cfg).await?;
     db::ensure_indexes(&database).await?;
+    ensure_patterns_seeded(&database).await?;
 
     let llm = Arc::new(LlmRouter::from_config(&cfg)?);
     let auth = BasicAuthConfig {
