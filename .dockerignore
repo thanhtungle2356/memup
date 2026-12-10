@@ -1,0 +1,6 @@
+.git
+.env
+target
+dumps
+.codegraph
+.DS_Store
