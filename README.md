@@ -26,7 +26,7 @@ Biến bắt buộc cho server: `MONGODB_URI`, `APP_PASSWORD`, và ít nhất m�
 cargo fmt --check
 cargo clippy --workspace -- -D warnings
 cargo test --workspace
-node --test web/
+node --test "web/*.test.js"
 
 # Chạy server local (cần .env hợp lệ)
 cargo run -p server

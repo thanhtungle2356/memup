@@ -48,4 +48,4 @@ jobs:
           node-version: 22
 
       - name: Run frontend engine tests
-        run: node --test web/
+        run: node --test "web/*.test.js"
