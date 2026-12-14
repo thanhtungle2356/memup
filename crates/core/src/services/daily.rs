@@ -128,8 +128,14 @@ pub fn select_daily_candidates(
     chosen
 }
 
-/// Pick the topic (from `focus_topics`, or all taxonomy topics if empty) with the fewest queued words.
-pub fn pick_sparsest_topic(queued_words: &[Word], focus_topics: &[String]) -> String {
+/// Pick the topic (from `focus_topics`, or all taxonomy topics if empty) with the fewest
+/// eligible queued words matching `target_cefr` and not present in `excluded_ids`.
+pub fn pick_sparsest_topic(
+    queued_words: &[Word],
+    focus_topics: &[String],
+    target_cefr: Cefr,
+    excluded_ids: &HashSet<ObjectId>,
+) -> String {
     let pool: Vec<&str> = if focus_topics.is_empty() {
         topic_codes()
     } else {
@@ -139,6 +145,12 @@ pub fn pick_sparsest_topic(queued_words: &[Word], focus_topics: &[String]) -> St
     let mut counts: HashMap<&str, usize> = pool.iter().map(|&t| (t, 0)).collect();
     for w in queued_words {
         if w.status != WordStatus::Queued {
+            continue;
+        }
+        if w.cefr.as_deref().and_then(Cefr::parse) != Some(target_cefr) {
+            continue;
+        }
+        if w.id.is_some_and(|id| excluded_ids.contains(&id)) {
             continue;
         }
         for topic in &w.topics {
@@ -203,7 +215,12 @@ pub async fn get_or_create_today_batch(
         if let Some(target_cefr) = Cefr::parse(&settings.target_cefr) {
             let missing = settings.daily_new_words as usize - selected.len();
             let gen_count = missing.clamp(5, 20);
-            let topic = pick_sparsest_topic(&candidates, &settings.focus_topics);
+            let topic = pick_sparsest_topic(
+                &candidates,
+                &settings.focus_topics,
+                target_cefr,
+                &excluded_ids,
+            );
             auto_generated = 1;
 
             match generate_words(db, llm, target_cefr, &settings.track, &topic, gen_count).await {
@@ -477,7 +494,86 @@ mod tests {
         let topic = pick_sparsest_topic(
             &[w1, w2, w3],
             &["food_drink".to_string(), "travel".to_string()],
+            Cefr::A2,
+            &HashSet::new(),
         );
         assert_eq!(topic, "travel");
+    }
+
+    #[test]
+    fn pick_sparsest_topic_ignores_other_cefr_and_excluded_ids() {
+        // food_drink has 1 eligible A2 word, plus 2 B1 words and 2 excluded A2 words (must be ignored).
+        let food_a2 = make_candidate(
+            "bread",
+            "A2",
+            &["general"],
+            &["food_drink"],
+            WordSource::Prepedu,
+            None,
+            true,
+        );
+        let food_b1_1 = make_candidate(
+            "cuisine",
+            "B1",
+            &["general"],
+            &["food_drink"],
+            WordSource::Prepedu,
+            None,
+            true,
+        );
+        let food_b1_2 = make_candidate(
+            "beverage",
+            "B1",
+            &["general"],
+            &["food_drink"],
+            WordSource::Prepedu,
+            None,
+            true,
+        );
+        let food_excluded = make_candidate(
+            "soup",
+            "A2",
+            &["general"],
+            &["food_drink"],
+            WordSource::Prepedu,
+            None,
+            true,
+        );
+
+        // travel has 2 eligible A2 words -> food_drink (1) is sparser than travel (2).
+        let travel_a2_1 = make_candidate(
+            "ticket",
+            "A2",
+            &["general"],
+            &["travel"],
+            WordSource::Prepedu,
+            None,
+            true,
+        );
+        let travel_a2_2 = make_candidate(
+            "hotel",
+            "A2",
+            &["general"],
+            &["travel"],
+            WordSource::Prepedu,
+            None,
+            true,
+        );
+
+        let excluded: HashSet<ObjectId> = [food_excluded.id.unwrap()].into_iter().collect();
+        let topic = pick_sparsest_topic(
+            &[
+                food_a2,
+                food_b1_1,
+                food_b1_2,
+                food_excluded,
+                travel_a2_1,
+                travel_a2_2,
+            ],
+            &["food_drink".to_string(), "travel".to_string()],
+            Cefr::A2,
+            &excluded,
+        );
+        assert_eq!(topic, "food_drink");
     }
 }
