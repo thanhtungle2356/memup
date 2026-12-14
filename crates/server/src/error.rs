@@ -19,6 +19,7 @@ pub struct ErrorDetail {
 #[derive(Debug)]
 pub enum ApiError {
     BadRequest(String),
+    NotReady(String),
     Unauthorized(String),
     NotFound(String),
     Conflict(String),
@@ -30,6 +31,7 @@ impl ApiError {
     pub fn status_and_code(&self) -> (StatusCode, &'static str, &str) {
         match self {
             Self::BadRequest(msg) => (StatusCode::BAD_REQUEST, "bad_request", msg),
+            Self::NotReady(msg) => (StatusCode::BAD_REQUEST, "not_ready", msg),
             Self::Unauthorized(msg) => (StatusCode::UNAUTHORIZED, "unauthorized", msg),
             Self::NotFound(msg) => (StatusCode::NOT_FOUND, "not_found", msg),
             Self::Conflict(msg) => (StatusCode::CONFLICT, "conflict", msg),

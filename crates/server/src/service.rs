@@ -5,30 +5,36 @@ use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use futures::TryStreamExt;
 use memup_core::{
-    db::{patterns_collection, settings_collection, words_collection},
+    db::{
+        daily_stats_collection, patterns_collection, progress_collection, settings_collection,
+        words_collection,
+    },
     importers::prepedu::normalize_ipa,
     llm::router::LlmRouter,
     models::{
         settings::APP_SETTINGS_ID, AppSettings, CefrSource, ExampleSentence, MemriseMeta, Pattern,
-        Word, WordSource, WordStatus,
+        Progress, Word, WordSource, WordStatus,
     },
     seed::patterns::default_patterns,
     services::{
         daily::get_or_create_today_batch,
+        distractors::{build_for, load_distractor_candidates, Distractors},
         enrichment::{enrich_batch_manual, EnrichReport},
         generator::{
             accept_generated_words, generate_words, AcceptReport, GeneratedItem, GeneratorError,
         },
         labeling::label_batch,
     },
+    srs,
     taxonomy::{is_valid_topic, is_valid_track, normalize_word_key, Cefr},
 };
 use mongodb::{
-    options::{FindOptions, ReplaceOptions},
+    error::{ErrorKind, WriteFailure},
+    options::{FindOptions, ReplaceOptions, UpdateOptions},
     Database,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use tracing::warn;
 
@@ -95,6 +101,66 @@ impl From<Word> for WordDto {
             updated_at: w.updated_at,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProgressDto {
+    pub word_id: String,
+    pub level: u8,
+    pub due_at: DateTime<Utc>,
+    pub reps: u32,
+    pub lapses: u32,
+    pub plant_mistakes: u32,
+    pub planted_at: DateTime<Utc>,
+    pub last_reviewed_at: Option<DateTime<Utc>>,
+    pub last_result_id: String,
+}
+
+impl From<Progress> for ProgressDto {
+    fn from(p: Progress) -> Self {
+        Self {
+            word_id: p.word_id.to_hex(),
+            level: p.level,
+            due_at: p.due_at,
+            reps: p.reps,
+            lapses: p.lapses,
+            plant_mistakes: p.plant_mistakes,
+            planted_at: p.planted_at,
+            last_reviewed_at: p.last_reviewed_at,
+            last_result_id: p.last_result_id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LearnWordItem {
+    pub word: WordDto,
+    pub ready: bool,
+    pub distractors: Option<Distractors>,
+    pub progress: Option<ProgressDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LearnCounts {
+    pub total: usize,
+    pub planted: usize,
+    pub remaining: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LearnTodayResponse {
+    pub date: String,
+    pub chunk_size: u32,
+    pub words: Vec<LearnWordItem>,
+    pub counts: LearnCounts,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PlantWordRequest {
+    pub word_id: String,
+    pub result_id: String,
+    #[serde(default)]
+    pub mistakes: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -168,6 +234,8 @@ impl From<AppSettings> for SettingsPayload {
 #[async_trait]
 pub trait AppService: Send + Sync {
     async fn today_words(&self) -> Result<TodayWordsResponse, ApiError>;
+    async fn learn_today(&self) -> Result<LearnTodayResponse, ApiError>;
+    async fn plant_word(&self, req: PlantWordRequest) -> Result<ProgressDto, ApiError>;
     async fn list_words(&self, q: ListWordsQuery) -> Result<ListWordsResponse, ApiError>;
     async fn create_word(&self, req: CreateWordRequest) -> Result<WordDto, ApiError>;
     async fn patch_word(&self, id: &str, req: PatchWordRequest) -> Result<WordDto, ApiError>;
@@ -218,6 +286,151 @@ impl AppService for MongoAppService {
             settings: res.settings.into(),
             words: res.words.into_iter().map(WordDto::from).collect(),
         })
+    }
+
+    async fn learn_today(&self) -> Result<LearnTodayResponse, ApiError> {
+        let res = get_or_create_today_batch(&self.db, &self.llm, self.tz, &self.default_settings)
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+
+        let visible: Vec<Word> = res
+            .words
+            .into_iter()
+            .filter(|w| !matches!(w.status, WordStatus::Skip | WordStatus::Known))
+            .collect();
+
+        let word_ids: Vec<ObjectId> = visible.iter().filter_map(|w| w.id).collect();
+        let mut progress_map: HashMap<ObjectId, Progress> = HashMap::new();
+        if !word_ids.is_empty() {
+            let docs: Vec<Progress> = progress_collection(&self.db)
+                .find(doc! { "word_id": { "$in": &word_ids } })
+                .await
+                .map_err(|e| ApiError::Internal(e.to_string()))?
+                .try_collect()
+                .await
+                .map_err(|e| ApiError::Internal(e.to_string()))?;
+            for p in docs {
+                progress_map.insert(p.word_id, p);
+            }
+        }
+
+        let candidates = load_distractor_candidates(&self.db, &visible)
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+
+        let mut items = Vec::with_capacity(visible.len());
+        let mut planted = 0usize;
+        for w in visible {
+            let ready = w.meaning_display().is_some();
+            let distractors = if ready {
+                build_for(&w, &candidates)
+            } else {
+                None
+            };
+            let prog =
+                w.id.and_then(|id| progress_map.remove(&id))
+                    .map(ProgressDto::from);
+            if prog.is_some() {
+                planted += 1;
+            }
+            items.push(LearnWordItem {
+                word: WordDto::from(w),
+                ready,
+                distractors,
+                progress: prog,
+            });
+        }
+
+        let total = items.len();
+        let remaining = total.saturating_sub(planted);
+        Ok(LearnTodayResponse {
+            date: res.date,
+            chunk_size: res.settings.session_chunk,
+            words: items,
+            counts: LearnCounts {
+                total,
+                planted,
+                remaining,
+            },
+        })
+    }
+
+    async fn plant_word(&self, req: PlantWordRequest) -> Result<ProgressDto, ApiError> {
+        let oid = ObjectId::parse_str(&req.word_id)
+            .map_err(|_| ApiError::BadRequest(format!("invalid word_id '{}'", req.word_id)))?;
+        let result_id = req.result_id.trim();
+        if result_id.is_empty() {
+            return Err(ApiError::BadRequest(
+                "result_id must not be empty".to_string(),
+            ));
+        }
+
+        let words_coll = words_collection(&self.db);
+        let word = words_coll
+            .find_one(doc! { "_id": oid })
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?
+            .ok_or_else(|| ApiError::NotFound(format!("word '{}' not found", req.word_id)))?;
+
+        if !matches!(word.status, WordStatus::Queued | WordStatus::Learning) {
+            return Err(ApiError::BadRequest(format!(
+                "word status '{}' cannot be planted",
+                word.status.as_str()
+            )));
+        }
+
+        if word.meaning_display().is_none() {
+            return Err(ApiError::NotReady(
+                "word does not have a Vietnamese meaning yet".to_string(),
+            ));
+        }
+
+        let today = Utc::now().with_timezone(&self.tz).date_naive();
+        let date_str = today.format("%Y-%m-%d").to_string();
+        let new_progress = srs::plant(oid, today, self.tz, result_id, req.mistakes);
+        let prog_coll = progress_collection(&self.db);
+
+        match prog_coll.insert_one(&new_progress).await {
+            Ok(_) => {
+                let now_bson =
+                    bson::to_bson(&Utc::now()).map_err(|e| ApiError::Internal(e.to_string()))?;
+                let _ = words_coll
+                    .update_one(
+                        doc! { "_id": oid },
+                        doc! { "$set": { "status": "learning", "updated_at": now_bson } },
+                    )
+                    .await;
+
+                let opts = UpdateOptions::builder().upsert(true).build();
+                let _ = daily_stats_collection(&self.db)
+                    .update_one(
+                        doc! { "date": &date_str },
+                        doc! {
+                            "$inc": { "planted": 1u32 },
+                            "$setOnInsert": {
+                                "date": &date_str,
+                                "reviewed": 0u32,
+                                "review_first_try_correct": 0u32
+                            }
+                        },
+                    )
+                    .with_options(opts)
+                    .await;
+
+                Ok(ProgressDto::from(new_progress))
+            }
+            Err(err) if is_duplicate_key_error(&err) => {
+                let existing = prog_coll
+                    .find_one(doc! { "word_id": oid })
+                    .await
+                    .map_err(|e| ApiError::Internal(e.to_string()))?
+                    .ok_or_else(|| {
+                        ApiError::Internal("duplicate progress disappeared".to_string())
+                    })?;
+                Ok(ProgressDto::from(existing))
+            }
+            Err(err) => Err(ApiError::Internal(err.to_string())),
+        }
     }
 
     async fn list_words(&self, q: ListWordsQuery) -> Result<ListWordsResponse, ApiError> {
@@ -591,6 +804,13 @@ pub fn validate_settings_payload(req: SettingsPayload) -> Result<SettingsPayload
         track,
         focus_topics,
     })
+}
+
+fn is_duplicate_key_error(err: &mongodb::error::Error) -> bool {
+    match err.kind.as_ref() {
+        ErrorKind::Write(WriteFailure::WriteError(we)) => we.code == 11000,
+        _ => false,
+    }
 }
 
 fn regex_escape(input: &str) -> String {
