@@ -15,7 +15,7 @@ use crate::taxonomy::{
     is_valid_topic, is_valid_track, normalize_word_key, topic_codes, Cefr, TRACKS,
 };
 use bson::doc;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
 use mongodb::{
     options::{FindOptions, UpdateOptions},
@@ -274,6 +274,44 @@ pub fn extract_focus_topic(item: &GeneratedItem) -> Option<String> {
         .filter(|t| is_valid_topic(t))
 }
 
+/// Build the MongoDB `Word` document for an accepted AI-generated item.
+pub fn build_accepted_word(item: &GeneratedItem, now: DateTime<Utc>) -> Option<Word> {
+    let word_key = normalize_word_key(&item.word);
+    if word_key.is_empty() {
+        return None;
+    }
+    let lemma = normalize_word_key(&item.lemma);
+    Some(Word {
+        id: None,
+        word: item.word.clone(),
+        word_key: word_key.clone(),
+        lemma: Some(if lemma.is_empty() { word_key } else { lemma }),
+        ipa: Some(item.ipa.clone()),
+        meaning_vi: item.meaning_vi.clone(),
+        meaning_vi_ai: Some(item.meaning_vi.clone()),
+        definition_en: None,
+        pos: Some(item.pos.clone()),
+        examples: item.examples.clone(),
+        collocations: item.collocations.clone(),
+        fit_patterns: item.fit_patterns.clone(),
+        cefr: Some(item.cefr.clone()),
+        cefr_source: Some(CefrSource::Ai),
+        tracks: item.tracks.clone(),
+        topics: item.topics.clone(),
+        audio_url: None,
+        source: WordSource::AiGenerated,
+        source_ref: Some(item.source_ref.clone()),
+        source_order: None,
+        memrise: None,
+        status: WordStatus::Queued,
+        labeled: true,
+        enriched: true,
+        enrich_attempts: 0,
+        created_at: now,
+        updated_at: now,
+    })
+}
+
 pub async fn accept_generated_words(
     db: &Database,
     items: &[GeneratedItem],
@@ -313,34 +351,9 @@ pub async fn accept_generated_words(
             focus_topic_candidate = extract_focus_topic(item);
         }
 
-        let word_doc = Word {
-            id: None,
-            word: item.word.clone(),
-            word_key: word_key.clone(),
-            lemma: Some(if lemma.is_empty() { word_key } else { lemma }),
-            ipa: Some(item.ipa.clone()),
-            meaning_vi: item.meaning_vi.clone(),
-            meaning_vi_ai: Some(item.meaning_vi.clone()),
-            definition_en: None,
-            pos: Some(item.pos.clone()),
-            examples: item.examples.clone(),
-            collocations: item.collocations.clone(),
-            fit_patterns: item.fit_patterns.clone(),
-            cefr: Some(item.cefr.clone()),
-            cefr_source: Some(CefrSource::Ai),
-            tracks: item.tracks.clone(),
-            topics: item.topics.clone(),
-            audio_url: None,
-            source: WordSource::AiGenerated,
-            source_ref: Some(item.source_ref.clone()),
-            source_order: None,
-            memrise: None,
-            status: WordStatus::Queued,
-            labeled: true,
-            enriched: true,
-            enrich_attempts: 1,
-            created_at: now,
-            updated_at: now,
+        let Some(word_doc) = build_accepted_word(item, now) else {
+            report.skipped_duplicates += 1;
+            continue;
         };
 
         let bson_doc = bson::to_document(&word_doc)?;
@@ -511,5 +524,32 @@ mod tests {
         // Returns None when neither source_ref nor topics[0] is valid.
         item.topics = vec!["invalid".to_string()];
         assert_eq!(extract_focus_topic(&item), None);
+    }
+
+    #[test]
+    fn build_accepted_word_sets_enrich_attempts_to_zero() {
+        let item = GeneratedItem {
+            word: "appetizer".to_string(),
+            word_key: "appetizer".to_string(),
+            lemma: "appetizer".to_string(),
+            pos: "noun".to_string(),
+            ipa: "/ˈæpətaɪzər/".to_string(),
+            meaning_vi: "món khai vị".to_string(),
+            examples: vec![],
+            collocations: vec!["order an appetizer".to_string()],
+            fit_patterns: vec!["2@1".to_string()],
+            cefr: "A2".to_string(),
+            tracks: vec!["general".to_string()],
+            topics: vec!["food_drink".to_string()],
+            source_ref: "A2/general/food_drink".to_string(),
+        };
+
+        let word = build_accepted_word(&item, Utc::now()).expect("valid word");
+        assert_eq!(word.enrich_attempts, 0);
+        assert!(word.enriched);
+        assert!(word.labeled);
+        assert_eq!(word.source, WordSource::AiGenerated);
+        assert_eq!(word.cefr_source, Some(CefrSource::Ai));
+        assert_eq!(word.status, WordStatus::Queued);
     }
 }
