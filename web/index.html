@@ -16,7 +16,21 @@
     </section>
 
     <div id="status-area"></div>
-    <section id="today-list" aria-live="polite"></section>
+
+    <section id="home-stats" class="home-stats-grid" aria-label="Thống kê hôm nay"></section>
+
+    <section class="cta-row" id="home-ctas">
+      <a class="btn btn-primary btn-cta" href="/learn.html" id="cta-learn">🌱 Học từ mới</a>
+      <a class="btn btn-secondary btn-cta" href="/review.html" id="cta-review" hidden>🔁 Ôn tập</a>
+    </section>
+
+    <section id="today-batch-wrap" hidden>
+      <button class="btn btn-secondary collapsible-toggle" id="toggle-today-list" type="button" aria-expanded="false">
+        <span id="toggle-today-label">Xem danh sách từ hôm nay</span>
+        <span id="toggle-today-arrow">▾</span>
+      </button>
+      <div id="today-list" hidden aria-live="polite"></div>
+    </section>
   </main>
   <script src="/app.js"></script>
   <script>initTodayPage();</script>

@@ -29,6 +29,31 @@
           </div>
         </div>
 
+        <div class="form-grid" style="margin-bottom:18px">
+          <div class="field">
+            <label for="s-accent">Giọng đọc trình duyệt</label>
+            <select id="s-accent">
+              <option value="us">🇺🇸 Anh-Mỹ (US)</option>
+              <option value="gb">🇬🇧 Anh-Anh (UK)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="s-audio-source">Nguồn phát âm</label>
+            <select id="s-audio-source">
+              <option value="memrise">Ưu tiên audio Memrise</option>
+              <option value="tts">Chỉ dùng giọng trình duyệt</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="s-review-cap">Giới hạn ôn tập mỗi ngày (10–200)</label>
+            <input id="s-review-cap" type="number" min="10" max="200" value="50" required />
+          </div>
+          <div class="field">
+            <label for="s-chunk">Số từ mỗi nhóm học (3–10)</label>
+            <input id="s-chunk" type="number" min="3" max="10" value="5" required />
+          </div>
+        </div>
+
         <div class="field" style="margin-bottom:18px">
           <label>Chủ đề ưu tiên (bỏ trống để xoay vòng mọi chủ đề)</label>
           <div id="s-topics" class="topic-grid"></div>

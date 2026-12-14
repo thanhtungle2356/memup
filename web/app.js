@@ -123,14 +123,29 @@ function renderNav(activePage) {
 async function initTodayPage() {
   renderNav("today");
   const banner = document.getElementById("status-area");
+  const statsEl = document.getElementById("home-stats");
+  const ctaReview = document.getElementById("cta-review");
+  const batchWrap = document.getElementById("today-batch-wrap");
+  const toggleBtn = document.getElementById("toggle-today-list");
+  const toggleLabel = document.getElementById("toggle-today-label");
+  const toggleArrow = document.getElementById("toggle-today-arrow");
   const listEl = document.getElementById("today-list");
   const pathEl = document.getElementById("learning-path");
   const dateEl = document.getElementById("today-date");
 
+  if (toggleBtn) {
+    toggleBtn.addEventListener("click", () => {
+      const expanded = !listEl.hidden;
+      listEl.hidden = expanded;
+      toggleBtn.setAttribute("aria-expanded", String(!expanded));
+      toggleArrow.textContent = expanded ? "▾" : "▴";
+    });
+  }
+
   async function load() {
-    showBanner(banner, "info", "Đang tải lô từ hôm nay...");
+    showBanner(banner, "info", "Đang tải dữ liệu hôm nay...");
     try {
-      const [taxonomy, data] = await Promise.all([
+      const [taxonomy, data, stats] = await Promise.all([
         getTaxonomy(),
         apiFetch("/api/today/words", {
           onSlow: () =>
@@ -140,6 +155,7 @@ async function initTodayPage() {
               "Server đang thức dậy trên Render hoặc đang bổ sung từ mới — vui lòng chờ vài giây..."
             ),
         }),
+        apiFetch("/api/stats/today"),
       ]);
       showBanner(banner, null, "");
 
@@ -154,7 +170,47 @@ async function initTodayPage() {
       } · ${focusText}`;
       dateEl.textContent = `Ngày ${data.date || ""} · ${
         (data.words || []).length
-      } từ mới`;
+      } từ trong lô hôm nay`;
+
+      // Render stats cards (streak, learned today, due now, accuracy)
+      const accText =
+        stats.accuracy === null || stats.accuracy === undefined
+          ? "—"
+          : `${Math.round(stats.accuracy * 100)}%`;
+      statsEl.innerHTML = `
+        <div class="home-stat-card">
+          <div class="home-stat-label">Streak</div>
+          <div class="home-stat-value">🔥 ${stats.streak || 0} ngày</div>
+        </div>
+        <div class="home-stat-card">
+          <div class="home-stat-label">Hôm nay</div>
+          <div class="home-stat-value">${stats.planted || 0} mới · ${stats.reviewed || 0} ôn</div>
+        </div>
+        <div class="home-stat-card">
+          <div class="home-stat-label">Đến hạn ôn</div>
+          <div class="home-stat-value">${stats.due_now || 0} <span class="muted" style="font-size:0.85rem;font-weight:600">(mai: ${stats.due_tomorrow || 0})</span></div>
+        </div>
+        <div class="home-stat-card">
+          <div class="home-stat-label">Chính xác ôn</div>
+          <div class="home-stat-value">${accText}</div>
+        </div>
+      `;
+
+      // Show or hide Review CTA based on due_now
+      if (ctaReview) {
+        if ((stats.due_now || 0) > 0) {
+          ctaReview.hidden = false;
+          ctaReview.textContent = `🔁 Ôn tập (${stats.due_now} từ)`;
+        } else {
+          ctaReview.hidden = true;
+        }
+      }
+
+      // Collapsible list of today's words (collapsed by default)
+      if (batchWrap) batchWrap.hidden = false;
+      if (toggleLabel) {
+        toggleLabel.textContent = `Xem danh sách ${(data.words || []).length} từ hôm nay`;
+      }
 
       if (!data.words || data.words.length === 0) {
         listEl.innerHTML = `
@@ -340,6 +396,21 @@ async function initWordsPage() {
             const topicText = (w.topics || [])
               .map((t) => labels[t] || t)
               .join(", ");
+            const progHtml = w.progress
+              ? (() => {
+                  const dueDate = new Date(w.progress.due_at);
+                  const isDue = dueDate <= new Date();
+                  const dueLabel = isDue
+                    ? "Đến hạn"
+                    : dueDate.toLocaleDateString("vi-VN", {
+                        timeZone: "Asia/Ho_Chi_Minh",
+                      });
+                  return `
+                    <span class="badge badge-cefr">Cấp ${w.progress.level}</span>
+                    <span class="badge ${isDue ? "badge-warn" : ""}">Ôn: ${escapeHtml(dueLabel)}</span>
+                  `;
+                })()
+              : "";
             return `
               <div class="word-row" data-id="${escapeHtml(w.id)}">
                 <div>
@@ -348,16 +419,22 @@ async function initWordsPage() {
                     ${w.ipa ? `<span class="word-ipa">${escapeHtml(w.ipa)}</span>` : ""}
                   </div>
                   <div class="muted" style="font-size:0.88rem">
-                    ${escapeHtml(w.meaning_vi || w.definition_en || "")}
+                    ${escapeHtml(w.meaning_vi || w.meaning_vi_ai || w.definition_en || "")}
                   </div>
                   <div class="badges" style="margin-top:6px">
                     <span class="badge">${escapeHtml(w.source)}</span>
                     <span class="badge ${w.status === "skip" ? "badge-warn" : "badge-topic"}">${escapeHtml(w.status)}</span>
+                    ${progHtml}
                     ${topicText ? `<span class="badge">${escapeHtml(topicText)}</span>` : ""}
                   </div>
                 </div>
                 <div class="word-row-actions">
                   <select class="quick-cefr" aria-label="Sửa CEFR">${cefrOpts}</select>
+                  ${
+                    w.progress
+                      ? `<button class="btn btn-secondary btn-sm reset-progress">Reset tiến độ</button>`
+                      : ""
+                  }
                   <button class="btn btn-secondary btn-sm toggle-status" data-next="${nextStatus}">
                     ${toggleLabel}
                   </button>
@@ -366,6 +443,23 @@ async function initWordsPage() {
             `;
           })
           .join("");
+
+        listEl.querySelectorAll(".reset-progress").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            const row = btn.closest(".word-row");
+            const id = row.getAttribute("data-id");
+            btn.disabled = true;
+            try {
+              await apiFetch(`/api/words/${encodeURIComponent(id)}/reset-progress`, {
+                method: "POST",
+              });
+              await load();
+            } catch (err) {
+              showBanner(banner, "error", `Không reset được tiến độ: ${err.message}`);
+              btn.disabled = false;
+            }
+          });
+        });
 
         listEl.querySelectorAll(".toggle-status").forEach((btn) => {
           btn.addEventListener("click", async () => {
@@ -609,6 +703,10 @@ async function initSettingsPage() {
   const sDaily = document.getElementById("s-daily");
   const sCefr = document.getElementById("s-cefr");
   const sTrack = document.getElementById("s-track");
+  const sAccent = document.getElementById("s-accent");
+  const sAudioSource = document.getElementById("s-audio-source");
+  const sReviewCap = document.getElementById("s-review-cap");
+  const sChunk = document.getElementById("s-chunk");
   const topicsWrap = document.getElementById("s-topics");
 
   async function load() {
@@ -624,6 +722,11 @@ async function initSettingsPage() {
       showBanner(banner, null, "");
 
       sDaily.value = settings.daily_new_words || 10;
+      if (sAccent) sAccent.value = settings.accent || "us";
+      if (sAudioSource) sAudioSource.value = settings.audio_source || "memrise";
+      if (sReviewCap) sReviewCap.value = settings.daily_review_cap || 50;
+      if (sChunk) sChunk.value = settings.session_chunk || 5;
+
       sCefr.innerHTML = (taxonomy.cefr || [])
         .map(
           (c) =>
@@ -670,12 +773,16 @@ async function initSettingsPage() {
           target_cefr: sCefr.value,
           track: sTrack.value,
           focus_topics,
+          accent: sAccent ? sAccent.value : "us",
+          audio_source: sAudioSource ? sAudioSource.value : "memrise",
+          daily_review_cap: sReviewCap ? Number(sReviewCap.value) || 50 : 50,
+          session_chunk: sChunk ? Number(sChunk.value) || 5 : 5,
         },
       });
       showBanner(
         banner,
         "info",
-        "Đã lưu lộ trình học! Lộ trình mới sẽ áp dụng cho lô từ tiếp theo."
+        "Đã lưu lộ trình & cài đặt học! Thay đổi sẽ áp dụng cho phiên tiếp theo."
       );
     } catch (err) {
       showBanner(banner, "error", `Không lưu được cài đặt: ${err.message}`);
