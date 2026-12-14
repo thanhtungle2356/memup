@@ -257,6 +257,23 @@ pub async fn generate_words(
     ))
 }
 
+/// Extract the focus topic for `accept_generated_words(set_focus = true)`:
+/// prefers the `<topic>` segment of `source_ref` (`<cefr>/<track>/<topic>`),
+/// falling back to `topics.first()`.
+pub fn extract_focus_topic(item: &GeneratedItem) -> Option<String> {
+    let parts: Vec<&str> = item.source_ref.split('/').collect();
+    if parts.len() == 3 {
+        let candidate = parts[2].trim().to_ascii_lowercase();
+        if is_valid_topic(&candidate) {
+            return Some(candidate);
+        }
+    }
+    item.topics
+        .first()
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| is_valid_topic(t))
+}
+
 pub async fn accept_generated_words(
     db: &Database,
     items: &[GeneratedItem],
@@ -293,11 +310,7 @@ pub async fn accept_generated_words(
         }
 
         if focus_topic_candidate.is_none() {
-            if let Some(t) = item.topics.first() {
-                if is_valid_topic(t) {
-                    focus_topic_candidate = Some(t.clone());
-                }
-            }
+            focus_topic_candidate = extract_focus_topic(item);
         }
 
         let word_doc = Word {
@@ -465,5 +478,38 @@ mod tests {
         assert_eq!(items[0].tracks, vec!["general"]);
         assert_eq!(items[0].topics, vec!["food_drink"]);
         assert_eq!(items[0].source_ref, "A2/general/food_drink");
+    }
+
+    #[test]
+    fn extract_focus_topic_prefers_source_ref_over_topics_first() {
+        let mut item = GeneratedItem {
+            word: "appetizer".to_string(),
+            word_key: "appetizer".to_string(),
+            lemma: "appetizer".to_string(),
+            pos: "noun".to_string(),
+            ipa: "/ˈæpətaɪzər/".to_string(),
+            meaning_vi: "món khai vị".to_string(),
+            examples: vec![],
+            collocations: vec![],
+            fit_patterns: vec![],
+            cefr: "A2".to_string(),
+            tracks: vec!["general".to_string()],
+            topics: vec!["daily_life".to_string(), "food_drink".to_string()],
+            source_ref: "A2/general/food_drink".to_string(),
+        };
+
+        // Prefers source_ref topic even when topics[0] is different.
+        assert_eq!(extract_focus_topic(&item).as_deref(), Some("food_drink"));
+
+        // Falls back to topics.first() when source_ref has invalid/missing topic.
+        item.source_ref = "A2/general/not_a_topic".to_string();
+        assert_eq!(extract_focus_topic(&item).as_deref(), Some("daily_life"));
+
+        item.source_ref = "malformed".to_string();
+        assert_eq!(extract_focus_topic(&item).as_deref(), Some("daily_life"));
+
+        // Returns None when neither source_ref nor topics[0] is valid.
+        item.topics = vec!["invalid".to_string()];
+        assert_eq!(extract_focus_topic(&item), None);
     }
 }
