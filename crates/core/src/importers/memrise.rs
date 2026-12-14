@@ -125,7 +125,10 @@ pub fn match_memrise_filename(file_name: &str) -> Option<Cefr> {
     Cefr::parse(&caps[1])
 }
 
-pub fn load_memrise_dir(dir: &Path) -> Result<LoadDirResult, MemriseError> {
+pub fn load_memrise_dir(
+    dir: &Path,
+    expected_total_override: Option<usize>,
+) -> Result<LoadDirResult, MemriseError> {
     let mut files_by_level: BTreeMap<Cefr, Vec<(String, PathBuf)>> = BTreeMap::new();
     let mut skipped_files = Vec::new();
 
@@ -171,7 +174,7 @@ pub fn load_memrise_dir(dir: &Path) -> Result<LoadDirResult, MemriseError> {
             pages.push((name.clone(), page));
         }
 
-        let level_res = parse_memrise_pages(cefr, &pages);
+        let level_res = parse_memrise_pages(cefr, &pages, expected_total_override);
         result.levels.insert(cefr, level_res);
     }
 
@@ -179,7 +182,11 @@ pub fn load_memrise_dir(dir: &Path) -> Result<LoadDirResult, MemriseError> {
 }
 
 /// Pure parser/deduplicator for a list of ordered Memrise pages belonging to one CEFR level.
-pub fn parse_memrise_pages(cefr: Cefr, pages: &[(String, MemrisePage)]) -> LevelLoadResult {
+pub fn parse_memrise_pages(
+    cefr: Cefr,
+    pages: &[(String, MemrisePage)],
+    expected_total_override: Option<usize>,
+) -> LevelLoadResult {
     let mut seen_learnable_ids = HashSet::new();
     let mut entries = Vec::new();
     let mut warnings = Vec::new();
@@ -247,24 +254,35 @@ pub fn parse_memrise_pages(cefr: Cefr, pages: &[(String, MemrisePage)]) -> Level
         }
     }
 
-    if let Some(total) = expected_total {
+    if let Some(total) = expected_total_override.or(expected_total) {
         if entries.len() < total {
             warnings.push(format!(
-                "{}: có {}/{} từ, có thể thiếu trang cuối",
+                "{}: có {}/{} từ (thiếu {} từ), có thể thiếu trang cuối",
                 cefr.as_str(),
                 entries.len(),
-                total
+                total,
+                total - entries.len()
             ));
         }
     }
 
     if let Some((last_name, last_page)) = pages.last() {
-        if last_page.has_more_pages == Some(true) {
-            warnings.push(format!(
-                "{}: file cuối '{}' vẫn có hasMorePages = true",
-                cefr.as_str(),
-                last_name
-            ));
+        match last_page.has_more_pages {
+            Some(true) => {
+                warnings.push(format!(
+                    "{}: file cuối '{}' vẫn có hasMorePages = true",
+                    cefr.as_str(),
+                    last_name
+                ));
+            }
+            None if last_page.learnables.len() == 100 => {
+                warnings.push(format!(
+                    "{}: file cuối '{}' có đúng 100 từ và không có hasMorePages — có thể thiếu trang tiếp theo",
+                    cefr.as_str(),
+                    last_name
+                ));
+            }
+            _ => {}
         }
     }
 
@@ -477,6 +495,7 @@ mod tests {
                 ("a1-01.json".to_string(), p1),
                 ("a1-02.json".to_string(), p2),
             ],
+            None,
         );
 
         assert_eq!(res.entries.len(), 3);
@@ -559,5 +578,53 @@ mod tests {
         let merged_manual = merge_memrise_into_existing(&manual_word, &incoming);
         assert_eq!(merged_manual.cefr.as_deref(), Some("B1"));
         assert_eq!(merged_manual.cefr_source, Some(CefrSource::Manual));
+    }
+
+    #[test]
+    fn warns_when_metadata_missing_and_last_page_has_100_or_below_expected_total() {
+        let make_learnable = |i: usize| MemriseLearnable {
+            learnable_id: format!("id-{i}"),
+            learning_element: format!("word{i}"),
+            definition_element: None,
+            audio_url: None,
+            progress: None,
+        };
+
+        // Case (a): no counts/hasMorePages, last page has exactly 100 learnables -> warn.
+        let full_page = MemrisePage {
+            learnables: (0..100).map(make_learnable).collect(),
+            has_more_pages: None,
+            counts: None,
+        };
+        let res_full =
+            parse_memrise_pages(Cefr::A1, &[("a1-01.json".to_string(), full_page)], None);
+        assert_eq!(res_full.entries.len(), 100);
+        assert_eq!(res_full.warnings.len(), 1);
+        assert!(res_full.warnings[0].contains("100 từ"));
+
+        // Case (b): no counts/hasMorePages, last page has < 100 learnables, --expected-total 200 -> warn shortfall.
+        let partial_page = MemrisePage {
+            learnables: (0..94).map(make_learnable).collect(),
+            has_more_pages: None,
+            counts: None,
+        };
+        let res_short = parse_memrise_pages(
+            Cefr::A1,
+            &[("a1-08.json".to_string(), partial_page)],
+            Some(200),
+        );
+        assert_eq!(res_short.entries.len(), 94);
+        assert_eq!(res_short.warnings.len(), 1);
+        assert!(res_short.warnings[0].contains("94/200"));
+        assert!(res_short.warnings[0].contains("thiếu 106 từ"));
+
+        // Case (c): no counts/hasMorePages, < 100 learnables, no expected_total -> no warning.
+        let ok_page = MemrisePage {
+            learnables: (0..42).map(make_learnable).collect(),
+            has_more_pages: None,
+            counts: None,
+        };
+        let res_ok = parse_memrise_pages(Cefr::A1, &[("a1-09.json".to_string(), ok_page)], None);
+        assert!(res_ok.warnings.is_empty());
     }
 }

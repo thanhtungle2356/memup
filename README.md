@@ -42,6 +42,8 @@ cargo run -p cli -- seed-patterns
 
 # 2. Import từ vựng Memrise từ dumps/memrise/ (chạy trước PREP để ưu tiên cấp độ & audio)
 cargo run -p cli -- import-memrise --dir dumps/memrise --dry-run
+# Nếu file dump không chứa `counts`/`hasMorePages`, có thể truyền --expected-total để kiểm tra thiếu trang:
+# cargo run -p cli -- import-memrise --dir dumps/memrise --expected-total 894 --dry-run
 cargo run -p cli -- import-memrise --dir dumps/memrise
 
 # 3. Import ~1000 từ thông dụng từ PREP (không ghi đè từ đã có)

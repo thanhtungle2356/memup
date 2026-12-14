@@ -47,6 +47,9 @@ enum Commands {
         /// Directory containing <cefr>-<nn>.json files
         #[arg(long, default_value = "dumps/memrise")]
         dir: PathBuf,
+        /// Optional expected total words per level (useful when JSON omits `counts.total`)
+        #[arg(long)]
+        expected_total: Option<usize>,
         /// Parse and print report without writing to MongoDB
         #[arg(long)]
         dry_run: bool,
@@ -105,8 +108,12 @@ async fn main() -> Result<()> {
                 report.total_rows, report.inserted, report.already_exists, report.skipped_stopwords
             );
         }
-        Commands::ImportMemrise { dir, dry_run } => {
-            let loaded = load_memrise_dir(&dir)?;
+        Commands::ImportMemrise {
+            dir,
+            expected_total,
+            dry_run,
+        } => {
+            let loaded = load_memrise_dir(&dir, expected_total)?;
             let report = if dry_run {
                 import_memrise_loaded(None, &loaded, true).await?
             } else {
