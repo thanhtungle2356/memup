@@ -41,3 +41,11 @@ jobs:
 
       - name: Run unit and integration tests
         run: cargo test --workspace
+
+      - name: Setup Node.js for frontend engine tests
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run frontend engine tests
+        run: node --test web/
