@@ -3,6 +3,7 @@ pub mod distractors;
 pub mod enrichment;
 pub mod generator;
 pub mod labeling;
+pub mod stats;
 
 pub const LEXICOGRAPHER_SYSTEM_PROMPT: &str = "\
 You are an English lexicographer helping a Vietnamese learner.

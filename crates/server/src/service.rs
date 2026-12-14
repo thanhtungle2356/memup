@@ -1,7 +1,7 @@
 use crate::error::ApiError;
 use async_trait::async_trait;
 use bson::{doc, oid::ObjectId};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use chrono_tz::Tz;
 use futures::TryStreamExt;
 use memup_core::{
@@ -12,8 +12,8 @@ use memup_core::{
     importers::prepedu::normalize_ipa,
     llm::router::LlmRouter,
     models::{
-        settings::APP_SETTINGS_ID, AppSettings, CefrSource, ExampleSentence, MemriseMeta, Pattern,
-        Progress, Word, WordSource, WordStatus,
+        settings::APP_SETTINGS_ID, AppSettings, CefrSource, DailyStats, ExampleSentence,
+        MemriseMeta, Pattern, Progress, Word, WordSource, WordStatus,
     },
     seed::patterns::default_patterns,
     services::{
@@ -24,6 +24,7 @@ use memup_core::{
             accept_generated_words, generate_words, AcceptReport, GeneratedItem, GeneratorError,
         },
         labeling::label_batch,
+        stats::{compute_accuracy, compute_streak, count_due_buckets},
     },
     srs,
     taxonomy::{is_valid_topic, is_valid_track, normalize_word_key, Cefr},
@@ -34,7 +35,7 @@ use mongodb::{
     Database,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use tracing::warn;
 
@@ -190,6 +191,17 @@ pub struct ReviewResultRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TodayStatsResponse {
+    pub date: String,
+    pub planted: u32,
+    pub reviewed: u32,
+    pub accuracy: Option<f64>,
+    pub due_now: usize,
+    pub due_tomorrow: usize,
+    pub streak: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TodayWordsResponse {
     pub date: String,
     pub settings: SettingsPayload,
@@ -265,6 +277,7 @@ pub trait AppService: Send + Sync {
     async fn review_due(&self, q: ReviewDueQuery) -> Result<ReviewDueResponse, ApiError>;
     async fn submit_review_result(&self, req: ReviewResultRequest)
         -> Result<ProgressDto, ApiError>;
+    async fn stats_today(&self) -> Result<TodayStatsResponse, ApiError>;
     async fn list_words(&self, q: ListWordsQuery) -> Result<ListWordsResponse, ApiError>;
     async fn create_word(&self, req: CreateWordRequest) -> Result<WordDto, ApiError>;
     async fn patch_word(&self, id: &str, req: PatchWordRequest) -> Result<WordDto, ApiError>;
@@ -627,6 +640,82 @@ impl AppService for MongoAppService {
                 ApiError::NotFound(format!("progress for word '{}' not found", req.word_id))
             })?;
         Ok(ProgressDto::from(current))
+    }
+
+    async fn stats_today(&self) -> Result<TodayStatsResponse, ApiError> {
+        let now = Utc::now();
+        let today = now.with_timezone(&self.tz).date_naive();
+        let date_str = today.format("%Y-%m-%d").to_string();
+
+        let all_stats: Vec<DailyStats> = daily_stats_collection(&self.db)
+            .find(doc! {})
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?
+            .try_collect()
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+
+        let mut planted = 0u32;
+        let mut reviewed = 0u32;
+        let mut first_try_correct = 0u32;
+        let mut study_dates: Vec<NaiveDate> = Vec::new();
+
+        for s in all_stats {
+            if s.date == date_str {
+                planted = s.planted;
+                reviewed = s.reviewed;
+                first_try_correct = s.review_first_try_correct;
+            }
+            if s.planted + s.reviewed > 0 {
+                if let Ok(parsed) = NaiveDate::parse_from_str(&s.date, "%Y-%m-%d") {
+                    study_dates.push(parsed);
+                }
+            }
+        }
+
+        let streak = compute_streak(&study_dates, today);
+        let accuracy = compute_accuracy(reviewed, first_try_correct);
+
+        // Fetch progress due before day_after_tomorrow to compute due_now & due_tomorrow.
+        let day_after_start = srs::start_of_day_utc(today + chrono::Duration::days(2), self.tz);
+        let day_after_bson =
+            bson::to_bson(&day_after_start).map_err(|e| ApiError::Internal(e.to_string()))?;
+        let candidate_progress: Vec<Progress> = progress_collection(&self.db)
+            .find(doc! { "due_at": { "$lt": day_after_bson } })
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?
+            .try_collect()
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+
+        let (due_now, due_tomorrow) = if candidate_progress.is_empty() {
+            (0, 0)
+        } else {
+            let ids: Vec<ObjectId> = candidate_progress.iter().map(|p| p.word_id).collect();
+            let active_words: Vec<Word> = words_collection(&self.db)
+                .find(doc! {
+                    "_id": { "$in": &ids },
+                    "status": { "$ne": "skip" }
+                })
+                .await
+                .map_err(|e| ApiError::Internal(e.to_string()))?
+                .try_collect()
+                .await
+                .map_err(|e| ApiError::Internal(e.to_string()))?;
+            let active_ids: HashSet<ObjectId> =
+                active_words.into_iter().filter_map(|w| w.id).collect();
+            count_due_buckets(&candidate_progress, &active_ids, now, today, self.tz)
+        };
+
+        Ok(TodayStatsResponse {
+            date: date_str,
+            planted,
+            reviewed,
+            accuracy,
+            due_now,
+            due_tomorrow,
+            streak,
+        })
     }
 
     async fn list_words(&self, q: ListWordsQuery) -> Result<ListWordsResponse, ApiError> {

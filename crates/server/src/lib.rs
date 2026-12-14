@@ -32,6 +32,7 @@ pub fn build_router(
         .route("/api/learn/plant", post(routes::api::post_learn_plant))
         .route("/api/review/due", get(routes::api::get_review_due))
         .route("/api/review/result", post(routes::api::post_review_result))
+        .route("/api/stats/today", get(routes::api::get_stats_today))
         .route(
             "/api/words",
             get(routes::api::list_words).post(routes::api::create_word),
@@ -86,7 +87,7 @@ mod tests {
         validate_settings_payload, CreateWordRequest, LearnCounts, LearnTodayResponse,
         LearnWordItem, ListWordsQuery, ListWordsResponse, PatchWordRequest, PlantWordRequest,
         ProgressDto, ReviewDueItem, ReviewDueQuery, ReviewDueResponse, ReviewResultRequest,
-        SettingsPayload, TodayWordsResponse, WordDto,
+        SettingsPayload, TodayStatsResponse, TodayWordsResponse, WordDto,
     };
     use std::collections::{BTreeMap, HashMap};
     use tokio::sync::Mutex;
@@ -322,6 +323,20 @@ mod tests {
             existing.last_reviewed_at = Some(Utc::now());
             *self.reviewed_count.lock().await += 1;
             Ok(existing.clone())
+        }
+
+        async fn stats_today(&self) -> Result<TodayStatsResponse, error::ApiError> {
+            let planted = *self.planted_count.lock().await;
+            let reviewed = *self.reviewed_count.lock().await;
+            Ok(TodayStatsResponse {
+                date: "2026-12-14".to_string(),
+                planted,
+                reviewed,
+                accuracy: if reviewed == 0 { None } else { Some(1.0) },
+                due_now: 0,
+                due_tomorrow: 0,
+                streak: if planted + reviewed > 0 { 1 } else { 0 },
+            })
         }
 
         async fn list_words(
@@ -863,5 +878,23 @@ mod tests {
             assert_eq!(res_resp.status(), StatusCode::OK);
         }
         assert_eq!(*mock.reviewed_count.lock().await, 1);
+
+        let stats_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/stats/today")
+                    .header(header::AUTHORIZATION, auth_header())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stats_resp.status(), StatusCode::OK);
+        let sbytes = axum::body::to_bytes(stats_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let sjson: serde_json::Value = serde_json::from_slice(&sbytes).unwrap();
+        assert_eq!(sjson["reviewed"], 1);
+        assert_eq!(sjson["streak"], 1);
     }
 }
