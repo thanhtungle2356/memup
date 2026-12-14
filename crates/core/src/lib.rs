@@ -7,4 +7,5 @@ pub mod llm;
 pub mod models;
 pub mod seed;
 pub mod services;
+pub mod srs;
 pub mod taxonomy;
