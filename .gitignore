@@ -2,4 +2,5 @@
 target/
 dumps/
 .codegraph/
+codebase.acb
 .DS_Store

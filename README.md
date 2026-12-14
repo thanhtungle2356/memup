@@ -88,3 +88,7 @@ cargo run -p cli -- label
   - Chạy `docker build` / `docker run --env-file .env -p 8080:8080` khi máy có Docker.
   - Chạy chuỗi CLI thật (`seed-patterns`, `import-memrise`, `import-prepedu`, `label`).
   - Push lên GitHub để xác nhận CI xanh và kết nối Render Blueprint.
+
+## Nợ kỹ thuật
+
+- **`GET /api/words` (`crates/server/src/service.rs`):** Hiện chạy 6 truy vấn `count_documents` tuần tự cho 6 cấp CEFR để tính `stats_by_cefr`. Hoãn sang đợt tối ưu sau: gộp thành 1 MongoDB aggregation (`$group` theo `$cefr`) để giảm số round-trip trên Atlas M0.
