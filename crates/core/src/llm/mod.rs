@@ -24,7 +24,7 @@ impl LlmError {
     pub fn should_fallback(&self) -> bool {
         match self {
             Self::RateLimited | Self::Timeout => true,
-            Self::Http(code, _) => *code >= 500,
+            Self::Http(code, _) => *code == 0 || *code >= 500,
             Self::BadResponse(_) | Self::Config(_) => false,
         }
     }

@@ -252,4 +252,29 @@ mod tests {
         let out = router.complete("sys", "hi", false).await.unwrap();
         assert_eq!(out.provider, "groq");
     }
+
+    #[tokio::test]
+    async fn falls_back_on_network_http_zero_error() {
+        let c1 = Arc::new(AtomicUsize::new(0));
+        let c2 = Arc::new(AtomicUsize::new(0));
+        let router = LlmRouter::new(vec![
+            Arc::new(MockProvider {
+                name: "gemini",
+                calls: c1.clone(),
+                result: || Err(LlmError::Http(0, "dns error".to_string())),
+            }),
+            Arc::new(MockProvider {
+                name: "groq",
+                calls: c2.clone(),
+                result: || Ok("recovered via groq".to_string()),
+            }),
+        ])
+        .unwrap();
+
+        let out = router.complete("sys", "hi", false).await.unwrap();
+        assert_eq!(out.provider, "groq");
+        assert_eq!(out.text, "recovered via groq");
+        assert_eq!(c1.load(Ordering::SeqCst), 1);
+        assert_eq!(c2.load(Ordering::SeqCst), 1);
+    }
 }
