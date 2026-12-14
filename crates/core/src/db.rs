@@ -1,5 +1,5 @@
 use crate::config::AppConfig;
-use crate::models::{AppSettings, DailyBatch, Pattern, Word};
+use crate::models::{AppSettings, DailyBatch, DailyStats, Pattern, Progress, Word};
 use bson::doc;
 use mongodb::{options::IndexOptions, Client, Collection, Database, IndexModel};
 use thiserror::Error;
@@ -9,6 +9,8 @@ pub const COLL_WORDS: &str = "words";
 pub const COLL_PATTERNS: &str = "patterns";
 pub const COLL_DAILY_BATCHES: &str = "daily_batches";
 pub const COLL_SETTINGS: &str = "settings";
+pub const COLL_PROGRESS: &str = "progress";
+pub const COLL_DAILY_STATS: &str = "daily_stats";
 
 #[derive(Debug, Error)]
 pub enum DbError {
@@ -38,6 +40,14 @@ pub fn daily_batches_collection(db: &Database) -> Collection<DailyBatch> {
 
 pub fn settings_collection(db: &Database) -> Collection<AppSettings> {
     db.collection(COLL_SETTINGS)
+}
+
+pub fn progress_collection(db: &Database) -> Collection<Progress> {
+    db.collection(COLL_PROGRESS)
+}
+
+pub fn daily_stats_collection(db: &Database) -> Collection<DailyStats> {
+    db.collection(COLL_DAILY_STATS)
 }
 
 /// Build the full list of index definitions for `words`.
@@ -71,6 +81,23 @@ pub fn daily_batch_index_models() -> Vec<IndexModel> {
         .build()]
 }
 
+pub fn progress_index_models() -> Vec<IndexModel> {
+    vec![
+        IndexModel::builder()
+            .keys(doc! { "word_id": 1 })
+            .options(IndexOptions::builder().unique(true).build())
+            .build(),
+        IndexModel::builder().keys(doc! { "due_at": 1 }).build(),
+    ]
+}
+
+pub fn daily_stats_index_models() -> Vec<IndexModel> {
+    vec![IndexModel::builder()
+        .keys(doc! { "date": 1 })
+        .options(IndexOptions::builder().unique(true).build())
+        .build()]
+}
+
 /// Create all required indexes idempotently. Safe to call on every startup.
 pub async fn ensure_indexes(db: &Database) -> Result<(), DbError> {
     words_collection(db)
@@ -81,6 +108,12 @@ pub async fn ensure_indexes(db: &Database) -> Result<(), DbError> {
         .await?;
     daily_batches_collection(db)
         .create_indexes(daily_batch_index_models())
+        .await?;
+    progress_collection(db)
+        .create_indexes(progress_index_models())
+        .await?;
+    daily_stats_collection(db)
+        .create_indexes(daily_stats_index_models())
         .await?;
     info!("indexes ensured");
     Ok(())
@@ -117,5 +150,19 @@ mod tests {
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].keys, doc! { "date": 1 });
         assert_eq!(d[0].options.as_ref().and_then(|o| o.unique), Some(true));
+    }
+
+    #[test]
+    fn progress_and_daily_stats_indexes_match_spec() {
+        let p = progress_index_models();
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0].keys, doc! { "word_id": 1 });
+        assert_eq!(p[0].options.as_ref().and_then(|o| o.unique), Some(true));
+        assert_eq!(p[1].keys, doc! { "due_at": 1 });
+
+        let s = daily_stats_index_models();
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].keys, doc! { "date": 1 });
+        assert_eq!(s[0].options.as_ref().and_then(|o| o.unique), Some(true));
     }
 }

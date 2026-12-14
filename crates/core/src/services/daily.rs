@@ -369,6 +369,10 @@ mod tests {
             target_cefr: cefr.to_string(),
             track: track.to_string(),
             focus_topics: focus.iter().map(|s| s.to_string()).collect(),
+            accent: "us".to_string(),
+            audio_source: "memrise".to_string(),
+            daily_review_cap: 50,
+            session_chunk: 5,
         }
     }
 

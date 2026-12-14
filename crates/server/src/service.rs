@@ -543,6 +543,10 @@ impl AppService for MongoAppService {
             target_cefr: validated.target_cefr.clone(),
             track: validated.track.clone(),
             focus_topics: validated.focus_topics.clone(),
+            accent: memup_core::models::settings::default_accent(),
+            audio_source: memup_core::models::settings::default_audio_source(),
+            daily_review_cap: memup_core::models::settings::default_daily_review_cap(),
+            session_chunk: memup_core::models::settings::default_session_chunk(),
         };
         let opts = ReplaceOptions::builder().upsert(true).build();
         settings_collection(&self.db)

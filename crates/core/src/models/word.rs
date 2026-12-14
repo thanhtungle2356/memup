@@ -147,3 +147,18 @@ pub struct Word {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
+
+impl Word {
+    /// Display Vietnamese meaning: prefers `meaning_vi`, falling back to `meaning_vi_ai`.
+    /// Returns `None` if neither has non-whitespace content.
+    pub fn meaning_display(&self) -> Option<&str> {
+        let primary = self.meaning_vi.trim();
+        if !primary.is_empty() {
+            return Some(primary);
+        }
+        self.meaning_vi_ai
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+}
