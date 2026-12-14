@@ -59,6 +59,20 @@ cargo run -p cli -- label
 # cargo run -p cli -- label --source prepedu --limit 1000
 ```
 
+### Tách `LLM_PRIMARY` giữa CLI gán nhãn (Gemini) và Server (Groq)
+
+Vì `dotenvy` không ghi đè biến môi trường đã truyền sẵn từ shell, có thể dùng cùng một file `.env` (khai báo đủ cả Gemini và Groq) nhưng chọn provider chính khác nhau cho từng tiến trình:
+
+```bash
+# Chạy CLI gán nhãn hàng loạt ưu tiên Gemini (fallback sang Groq nếu 429/5xx/timeout):
+LLM_PRIMARY=gemini cargo run -p cli -- label
+
+# Chạy server ưu tiên Groq (nhanh cho bổ sung lười / sinh từ; fallback sang Gemini):
+LLM_PRIMARY=groq cargo run -p server
+```
+
+Trên Render, đặt biến môi trường `LLM_PRIMARY=groq` trên Dashboard (hoặc trong `render.yaml`) để server chạy Groq làm provider chính, trong khi trên máy cá nhân chạy `LLM_PRIMARY=gemini cargo run -p cli -- label` khi cần gán nhãn hàng loạt.
+
 ## Triển khai 0đ (MongoDB Atlas + Render)
 
 ### 1. MongoDB Atlas (M0 Free)
