@@ -247,8 +247,42 @@ pub async fn load_patterns_or_default(db: &Database) -> Vec<Pattern> {
     }
 }
 
-/// Lazy enrichment for a list of word IDs. Never throws on LLM failure; returns a report.
+/// Build the MongoDB query filter for selecting words eligible for enrichment.
+/// Automatic enrichment enforces `enrich_attempts < MAX_ENRICH_ATTEMPTS`;
+/// manual retry (`bypass_attempt_limit = true`) omits the attempts cap.
+pub fn build_enrich_filter(word_ids: &[ObjectId], bypass_attempt_limit: bool) -> bson::Document {
+    let mut filter = doc! {
+        "_id": { "$in": word_ids },
+        "enriched": false,
+    };
+    if !bypass_attempt_limit {
+        filter.insert("enrich_attempts", doc! { "$lt": MAX_ENRICH_ATTEMPTS });
+    }
+    filter
+}
+
+/// Lazy enrichment for a list of word IDs (automatic flow: enforces `enrich_attempts < 3`).
+/// Never throws on LLM failure; returns a report.
 pub async fn enrich_batch(db: &Database, llm: &LlmRouter, word_ids: &[ObjectId]) -> EnrichReport {
+    enrich_batch_with_options(db, llm, word_ids, false).await
+}
+
+/// Manual enrichment trigger (`POST /api/words/enrich`): resets `enrich_attempts = 0`
+/// for the requested un-enriched IDs and bypasses the `enrich_attempts < 3` cap.
+pub async fn enrich_batch_manual(
+    db: &Database,
+    llm: &LlmRouter,
+    word_ids: &[ObjectId],
+) -> EnrichReport {
+    enrich_batch_with_options(db, llm, word_ids, true).await
+}
+
+async fn enrich_batch_with_options(
+    db: &Database,
+    llm: &LlmRouter,
+    word_ids: &[ObjectId],
+    bypass_attempt_limit: bool,
+) -> EnrichReport {
     let mut report = EnrichReport {
         requested: word_ids.len(),
         ..Default::default()
@@ -258,11 +292,20 @@ pub async fn enrich_batch(db: &Database, llm: &LlmRouter, word_ids: &[ObjectId])
     }
 
     let coll = words_collection(db);
-    let filter = doc! {
-        "_id": { "$in": word_ids },
-        "enriched": false,
-        "enrich_attempts": { "$lt": MAX_ENRICH_ATTEMPTS }
-    };
+    if bypass_attempt_limit {
+        if let Err(e) = coll
+            .update_many(
+                doc! { "_id": { "$in": word_ids }, "enriched": false },
+                doc! { "$set": { "enrich_attempts": 0u32 } },
+            )
+            .await
+        {
+            report.error = Some(format!("failed resetting enrich_attempts: {e}"));
+            return report;
+        }
+    }
+
+    let filter = build_enrich_filter(word_ids, bypass_attempt_limit);
 
     let words: Vec<Word> = match coll.find(filter).await {
         Ok(cursor) => match cursor.try_collect().await {
@@ -494,5 +537,20 @@ mod tests {
         assert_eq!(inv.examples.len(), 2);
         assert!(!map.contains_key("ticket")); // rejected: < 2 examples
         assert!(!map.contains_key("ghost")); // rejected: not in sent batch
+    }
+
+    #[test]
+    fn enrich_filter_enforces_attempt_limit_only_for_automatic_flow() {
+        let ids = vec![ObjectId::new()];
+
+        let auto_filter = build_enrich_filter(&ids, false);
+        assert_eq!(
+            auto_filter.get_document("enrich_attempts").unwrap(),
+            &doc! { "$lt": MAX_ENRICH_ATTEMPTS }
+        );
+
+        let manual_filter = build_enrich_filter(&ids, true);
+        assert!(!manual_filter.contains_key("enrich_attempts"));
+        assert_eq!(manual_filter.get_bool("enriched").unwrap(), false);
     }
 }

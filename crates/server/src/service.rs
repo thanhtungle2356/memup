@@ -15,7 +15,7 @@ use memup_core::{
     seed::patterns::default_patterns,
     services::{
         daily::get_or_create_today_batch,
-        enrichment::{enrich_batch, EnrichReport},
+        enrichment::{enrich_batch_manual, EnrichReport},
         generator::{
             accept_generated_words, generate_words, AcceptReport, GeneratedItem, GeneratorError,
         },
@@ -479,7 +479,7 @@ impl AppService for MongoAppService {
                 .map_err(|_| ApiError::BadRequest(format!("invalid word id '{raw}'")))?;
             oids.push(oid);
         }
-        Ok(enrich_batch(&self.db, &self.llm, &oids).await)
+        Ok(enrich_batch_manual(&self.db, &self.llm, &oids).await)
     }
 
     async fn generate(
