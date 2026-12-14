@@ -82,7 +82,10 @@ pub fn build_generate_prompt(
          Every item must be at level {cefr}; do not include easier or harder words.\n\
          Do NOT include any of these existing words: {existing_list}\n\
          For each item return the same fields as the enrichment task:\n\
-         word, lemma, pos, ipa, meaning_vi, examples (2 items {{en, vi}}), collocations, fit_patterns, cefr, tracks, topics.\n\n\
+         word, lemma, pos, ipa, meaning_vi, examples (2 items {{en, vi}}), collocations, fit_patterns, cefr, tracks, topics.\n\
+         - examples[0]: a natural sentence using the word, NOT constrained by the patterns below.\n\
+         - examples[1]: use a pattern from Patterns below ONLY if it sounds genuinely natural; otherwise write another natural sentence.\n\
+         - fit_patterns: codes of all patterns below that this word can be used with in a natural sentence (broad sense, not limited to examples[1]; can be empty).\n\n\
          Allowed tracks: [{tracks}]\n\
          Allowed topics: [{topics}]\n\
          Patterns:\n\

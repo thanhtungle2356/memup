@@ -111,9 +111,11 @@ pub fn build_enrich_prompt(words: &[Word], patterns: &[Pattern]) -> String {
          - pos: one of noun, verb, adjective, adverb, preposition, conjunction, pronoun, determiner, phrase, other\n\
          - ipa: American IPA wrapped in slashes\n\
          - meaning_vi: short Vietnamese meaning of the most common sense\n\
-         - examples: 2 items {{en, vi}}, following the level guide for the word's CEFR level; prefer sentences that use one of the patterns below when natural\n\
+         - examples: 2 items {{en, vi}}, following the level guide for the word's CEFR level:\n\
+           * examples[0]: a natural sentence using the word, NOT constrained by the patterns below\n\
+           * examples[1]: use a pattern from Patterns below ONLY if it sounds genuinely natural; otherwise write another natural sentence\n\
          - collocations: 2-3 common collocations\n\
-         - fit_patterns: codes of patterns below that this word fits naturally (can be empty)\n\
+         - fit_patterns: codes of all patterns below that this word can be used with in a natural sentence (broad sense, not limited to examples[1]; can be empty)\n\
          - cefr, tracks, topics: as in the allowed lists\n\n\
          Level guide:\n\
          {cefr_guide}\n\
