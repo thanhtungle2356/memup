@@ -1,4 +1,5 @@
 pub mod daily;
+pub mod distractors;
 pub mod enrichment;
 pub mod generator;
 pub mod labeling;
