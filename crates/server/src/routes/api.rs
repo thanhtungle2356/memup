@@ -1,7 +1,8 @@
 use crate::error::ApiError;
 use crate::service::{
     AppService, CreateWordRequest, LearnTodayResponse, ListWordsQuery, ListWordsResponse,
-    PatchWordRequest, PlantWordRequest, ProgressDto, SettingsPayload, TodayWordsResponse, WordDto,
+    PatchWordRequest, PlantWordRequest, ProgressDto, ReviewDueQuery, ReviewDueResponse,
+    ReviewResultRequest, SettingsPayload, TodayWordsResponse, WordDto,
 };
 use axum::{
     extract::{Path, Query, State},
@@ -40,6 +41,20 @@ pub async fn post_learn_plant(
     Json(req): Json<PlantWordRequest>,
 ) -> Result<Json<ProgressDto>, ApiError> {
     Ok(Json(svc.plant_word(req).await?))
+}
+
+pub async fn get_review_due(
+    State(svc): State<Arc<dyn AppService>>,
+    Query(query): Query<ReviewDueQuery>,
+) -> Result<Json<ReviewDueResponse>, ApiError> {
+    Ok(Json(svc.review_due(query).await?))
+}
+
+pub async fn post_review_result(
+    State(svc): State<Arc<dyn AppService>>,
+    Json(req): Json<ReviewResultRequest>,
+) -> Result<Json<ProgressDto>, ApiError> {
+    Ok(Json(svc.submit_review_result(req).await?))
 }
 
 pub async fn list_words(

@@ -163,6 +163,32 @@ pub struct PlantWordRequest {
     pub mistakes: u32,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ReviewDueQuery {
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewDueItem {
+    pub word: WordDto,
+    pub distractors: Option<Distractors>,
+    pub progress: ProgressDto,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewDueResponse {
+    pub items: Vec<ReviewDueItem>,
+    pub total_due: usize,
+    pub cap: u32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReviewResultRequest {
+    pub word_id: String,
+    pub result_id: String,
+    pub first_try_correct: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TodayWordsResponse {
     pub date: String,
@@ -236,6 +262,9 @@ pub trait AppService: Send + Sync {
     async fn today_words(&self) -> Result<TodayWordsResponse, ApiError>;
     async fn learn_today(&self) -> Result<LearnTodayResponse, ApiError>;
     async fn plant_word(&self, req: PlantWordRequest) -> Result<ProgressDto, ApiError>;
+    async fn review_due(&self, q: ReviewDueQuery) -> Result<ReviewDueResponse, ApiError>;
+    async fn submit_review_result(&self, req: ReviewResultRequest)
+        -> Result<ProgressDto, ApiError>;
     async fn list_words(&self, q: ListWordsQuery) -> Result<ListWordsResponse, ApiError>;
     async fn create_word(&self, req: CreateWordRequest) -> Result<WordDto, ApiError>;
     async fn patch_word(&self, id: &str, req: PatchWordRequest) -> Result<WordDto, ApiError>;
@@ -431,6 +460,173 @@ impl AppService for MongoAppService {
             }
             Err(err) => Err(ApiError::Internal(err.to_string())),
         }
+    }
+
+    async fn review_due(&self, q: ReviewDueQuery) -> Result<ReviewDueResponse, ApiError> {
+        let settings = settings_collection(&self.db)
+            .find_one(doc! { "_id": APP_SETTINGS_ID })
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?
+            .unwrap_or_else(|| self.default_settings.clone());
+
+        let cap = q.limit.unwrap_or(settings.daily_review_cap).clamp(1, 200);
+        let now_bson = bson::to_bson(&Utc::now()).map_err(|e| ApiError::Internal(e.to_string()))?;
+
+        let opts = FindOptions::builder().sort(doc! { "due_at": 1 }).build();
+        let due_progress: Vec<Progress> = progress_collection(&self.db)
+            .find(doc! { "due_at": { "$lte": now_bson } })
+            .with_options(opts)
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?
+            .try_collect()
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+
+        if due_progress.is_empty() {
+            return Ok(ReviewDueResponse {
+                items: Vec::new(),
+                total_due: 0,
+                cap,
+            });
+        }
+
+        let due_ids: Vec<ObjectId> = due_progress.iter().map(|p| p.word_id).collect();
+        // Exclude `status = skip` in the query (keep `learning` and `known` with progress).
+        let active_words: Vec<Word> = words_collection(&self.db)
+            .find(doc! {
+                "_id": { "$in": &due_ids },
+                "status": { "$ne": "skip" }
+            })
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?
+            .try_collect()
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+
+        let mut words_by_id: HashMap<ObjectId, Word> = active_words
+            .into_iter()
+            .filter_map(|w| w.id.map(|id| (id, w)))
+            .collect();
+
+        // Preserve due_at ascending order; count total_due before applying cap.
+        let mut eligible: Vec<(Progress, Word)> = Vec::new();
+        for p in due_progress {
+            if let Some(w) = words_by_id.remove(&p.word_id) {
+                eligible.push((p, w));
+            }
+        }
+
+        let total_due = eligible.len();
+        eligible.truncate(cap as usize);
+
+        let target_words: Vec<Word> = eligible.iter().map(|(_, w)| w.clone()).collect();
+        let candidates = load_distractor_candidates(&self.db, &target_words)
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+
+        let items = eligible
+            .into_iter()
+            .map(|(p, w)| {
+                let distractors = build_for(&w, &candidates);
+                ReviewDueItem {
+                    word: WordDto::from(w),
+                    distractors,
+                    progress: ProgressDto::from(p),
+                }
+            })
+            .collect();
+
+        Ok(ReviewDueResponse {
+            items,
+            total_due,
+            cap,
+        })
+    }
+
+    async fn submit_review_result(
+        &self,
+        req: ReviewResultRequest,
+    ) -> Result<ProgressDto, ApiError> {
+        let oid = ObjectId::parse_str(&req.word_id)
+            .map_err(|_| ApiError::BadRequest(format!("invalid word_id '{}'", req.word_id)))?;
+        let result_id = req.result_id.trim();
+        if result_id.is_empty() {
+            return Err(ApiError::BadRequest(
+                "result_id must not be empty".to_string(),
+            ));
+        }
+
+        let prog_coll = progress_collection(&self.db);
+        let existing = prog_coll
+            .find_one(doc! { "word_id": oid })
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?
+            .ok_or_else(|| {
+                ApiError::NotFound(format!("progress for word '{}' not found", req.word_id))
+            })?;
+
+        if existing.last_result_id == result_id {
+            return Ok(ProgressDto::from(existing));
+        }
+
+        let today = Utc::now().with_timezone(&self.tz).date_naive();
+        let date_str = today.format("%Y-%m-%d").to_string();
+        let next = srs::apply_review(&existing, req.first_try_correct, today, self.tz, result_id);
+
+        let due_bson =
+            bson::to_bson(&next.due_at).map_err(|e| ApiError::Internal(e.to_string()))?;
+        let reviewed_bson =
+            bson::to_bson(&next.last_reviewed_at).map_err(|e| ApiError::Internal(e.to_string()))?;
+
+        // Atomic idempotent update: only apply if last_result_id != result_id.
+        let updated = prog_coll
+            .find_one_and_update(
+                doc! { "word_id": oid, "last_result_id": { "$ne": result_id } },
+                doc! {
+                    "$set": {
+                        "level": next.level as i32,
+                        "due_at": due_bson,
+                        "reps": next.reps,
+                        "lapses": next.lapses,
+                        "last_reviewed_at": reviewed_bson,
+                        "last_result_id": result_id,
+                    }
+                },
+            )
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+
+        if updated.is_some() {
+            let correct_inc: u32 = if req.first_try_correct { 1 } else { 0 };
+            let opts = UpdateOptions::builder().upsert(true).build();
+            let _ = daily_stats_collection(&self.db)
+                .update_one(
+                    doc! { "date": &date_str },
+                    doc! {
+                        "$inc": {
+                            "reviewed": 1u32,
+                            "review_first_try_correct": correct_inc,
+                        },
+                        "$setOnInsert": {
+                            "date": &date_str,
+                            "planted": 0u32,
+                        }
+                    },
+                )
+                .with_options(opts)
+                .await;
+            return Ok(ProgressDto::from(next));
+        }
+
+        // Another concurrent request with the same result_id already applied it.
+        let current = prog_coll
+            .find_one(doc! { "word_id": oid })
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?
+            .ok_or_else(|| {
+                ApiError::NotFound(format!("progress for word '{}' not found", req.word_id))
+            })?;
+        Ok(ProgressDto::from(current))
     }
 
     async fn list_words(&self, q: ListWordsQuery) -> Result<ListWordsResponse, ApiError> {

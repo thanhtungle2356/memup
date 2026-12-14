@@ -30,6 +30,8 @@ pub fn build_router(
         .route("/api/today/words", get(routes::api::get_today_words))
         .route("/api/learn/today", get(routes::api::get_learn_today))
         .route("/api/learn/plant", post(routes::api::post_learn_plant))
+        .route("/api/review/due", get(routes::api::get_review_due))
+        .route("/api/review/result", post(routes::api::post_review_result))
         .route(
             "/api/words",
             get(routes::api::list_words).post(routes::api::create_word),
@@ -83,7 +85,8 @@ mod tests {
     use service::{
         validate_settings_payload, CreateWordRequest, LearnCounts, LearnTodayResponse,
         LearnWordItem, ListWordsQuery, ListWordsResponse, PatchWordRequest, PlantWordRequest,
-        ProgressDto, SettingsPayload, TodayWordsResponse, WordDto,
+        ProgressDto, ReviewDueItem, ReviewDueQuery, ReviewDueResponse, ReviewResultRequest,
+        SettingsPayload, TodayWordsResponse, WordDto,
     };
     use std::collections::{BTreeMap, HashMap};
     use tokio::sync::Mutex;
@@ -112,6 +115,7 @@ mod tests {
         words: Mutex<Vec<WordDto>>,
         progress: Mutex<HashMap<String, ProgressDto>>,
         planted_count: Mutex<u32>,
+        reviewed_count: Mutex<u32>,
     }
 
     impl MockAppService {
@@ -165,6 +169,7 @@ mod tests {
                 words: Mutex::new(vec![sample]),
                 progress: Mutex::new(HashMap::new()),
                 planted_count: Mutex::new(0),
+                reviewed_count: Mutex::new(0),
             }
         }
     }
@@ -255,6 +260,68 @@ mod tests {
             prog.insert(req.word_id, dto.clone());
             *self.planted_count.lock().await += 1;
             Ok(dto)
+        }
+
+        async fn review_due(
+            &self,
+            q: ReviewDueQuery,
+        ) -> Result<ReviewDueResponse, error::ApiError> {
+            let cap = q.limit.unwrap_or(50).clamp(1, 200);
+            let now = Utc::now();
+            let words = self.words.lock().await.clone();
+            let prog = self.progress.lock().await.clone();
+            let mut due: Vec<(ProgressDto, WordDto)> = Vec::new();
+            for (wid, p) in prog {
+                if p.due_at > now {
+                    continue;
+                }
+                if let Some(w) = words
+                    .iter()
+                    .find(|w| w.id == wid && w.status != WordStatus::Skip)
+                {
+                    due.push((p, w.clone()));
+                }
+            }
+            due.sort_by_key(|(p, _)| p.due_at);
+            let total_due = due.len();
+            due.truncate(cap as usize);
+            let items = due
+                .into_iter()
+                .map(|(p, w)| ReviewDueItem {
+                    word: w,
+                    distractors: None,
+                    progress: p,
+                })
+                .collect();
+            Ok(ReviewDueResponse {
+                items,
+                total_due,
+                cap,
+            })
+        }
+
+        async fn submit_review_result(
+            &self,
+            req: ReviewResultRequest,
+        ) -> Result<ProgressDto, error::ApiError> {
+            let mut prog = self.progress.lock().await;
+            let Some(existing) = prog.get_mut(&req.word_id) else {
+                return Err(error::ApiError::NotFound("progress not found".to_string()));
+            };
+            if existing.last_result_id == req.result_id {
+                return Ok(existing.clone());
+            }
+            if req.first_try_correct {
+                existing.level = (existing.level + 1).min(6);
+                existing.reps += 1;
+            } else {
+                existing.level = existing.level.saturating_sub(2).max(1);
+                existing.lapses += 1;
+            }
+            existing.last_result_id = req.result_id;
+            existing.last_reviewed_at = Some(Utc::now());
+            *self.reviewed_count.lock().await += 1;
+            Ok(existing.clone())
         }
 
         async fn list_words(
@@ -697,5 +764,104 @@ mod tests {
             assert_eq!(plant_resp.status(), StatusCode::OK);
         }
         assert_eq!(*mock.planted_count.lock().await, 1);
+    }
+
+    #[tokio::test]
+    async fn review_due_respects_due_at_limit_skip_and_result_idempotency() {
+        let mock = Arc::new(MockAppService::new());
+        let w2 = mock
+            .create_word(CreateWordRequest {
+                word: "ticket".to_string(),
+                meaning_vi: Some("vé".to_string()),
+                ipa: None,
+                cefr: Some("A1".to_string()),
+            })
+            .await
+            .unwrap();
+        let now = Utc::now();
+        {
+            let mut prog = mock.progress.lock().await;
+            // Word 1: due 2 hours ago
+            prog.insert(
+                "507f1f77bcf86cd799439011".to_string(),
+                ProgressDto {
+                    word_id: "507f1f77bcf86cd799439011".to_string(),
+                    level: 1,
+                    due_at: now - chrono::Duration::hours(2),
+                    reps: 0,
+                    lapses: 0,
+                    plant_mistakes: 0,
+                    planted_at: now - chrono::Duration::days(1),
+                    last_reviewed_at: None,
+                    last_result_id: "p1".to_string(),
+                },
+            );
+            // Word 2: due in the future (must not appear)
+            prog.insert(
+                w2.id.clone(),
+                ProgressDto {
+                    word_id: w2.id.clone(),
+                    level: 2,
+                    due_at: now + chrono::Duration::days(2),
+                    reps: 1,
+                    lapses: 0,
+                    plant_mistakes: 0,
+                    planted_at: now - chrono::Duration::days(2),
+                    last_reviewed_at: Some(now),
+                    last_result_id: "p2".to_string(),
+                },
+            );
+        }
+
+        let auth = BasicAuthConfig {
+            user: "me".to_string(),
+            password: "secret".to_string(),
+        };
+        let llm = Arc::new(LlmRouter::new(vec![Arc::new(DummyLlm)]).unwrap());
+        let svc: Arc<dyn AppService> = mock.clone();
+        let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+        let app = build_router(auth, llm, svc, web_dir);
+
+        let due_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/review/due?limit=1")
+                    .header(header::AUTHORIZATION, auth_header())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(due_resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(due_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["total_due"], 1);
+        assert_eq!(json["cap"], 1);
+        assert_eq!(json["items"].as_array().unwrap().len(), 1);
+        assert_eq!(json["items"][0]["word"]["id"], "507f1f77bcf86cd799439011");
+
+        // Submitting same result_id twice only increments reviewed_count once
+        for _ in 0..2 {
+            let res_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/review/result")
+                        .header(header::AUTHORIZATION, auth_header())
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            r#"{"word_id":"507f1f77bcf86cd799439011","result_id":"rev-abc","first_try_correct":true}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res_resp.status(), StatusCode::OK);
+        }
+        assert_eq!(*mock.reviewed_count.lock().await, 1);
     }
 }
