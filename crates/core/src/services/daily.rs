@@ -7,7 +7,7 @@ use crate::services::{
 };
 use crate::taxonomy::{topic_codes, Cefr};
 use bson::{doc, oid::ObjectId};
-use chrono::Utc;
+use chrono::{Datelike, NaiveDate, Utc};
 use chrono_tz::Tz;
 use futures::TryStreamExt;
 use mongodb::Database;
@@ -130,11 +130,14 @@ pub fn select_daily_candidates(
 
 /// Pick the topic (from `focus_topics`, or all taxonomy topics if empty) with the fewest
 /// eligible queued words matching `target_cefr` and not present in `excluded_ids`.
+/// When multiple topics tie for the lowest count, rotates deterministically by day
+/// (`date.ordinal() % tied.len()`).
 pub fn pick_sparsest_topic(
     queued_words: &[Word],
     focus_topics: &[String],
     target_cefr: Cefr,
     excluded_ids: &HashSet<ObjectId>,
+    date: NaiveDate,
 ) -> String {
     let pool: Vec<&str> = if focus_topics.is_empty() {
         topic_codes()
@@ -160,10 +163,19 @@ pub fn pick_sparsest_topic(
         }
     }
 
-    pool.into_iter()
-        .min_by_key(|t| *counts.get(t).unwrap_or(&0))
-        .unwrap_or("daily_life")
-        .to_string()
+    let Some(min_count) = pool.iter().map(|t| *counts.get(t).unwrap_or(&0)).min() else {
+        return "daily_life".to_string();
+    };
+    let tied: Vec<&str> = pool
+        .into_iter()
+        .filter(|t| *counts.get(t).unwrap_or(&0) == min_count)
+        .collect();
+    if tied.is_empty() {
+        return "daily_life".to_string();
+    }
+
+    let idx = (date.ordinal() as usize) % tied.len();
+    tied[idx].to_string()
 }
 
 pub fn today_date_string(tz: Tz) -> String {
@@ -176,7 +188,8 @@ pub async fn get_or_create_today_batch(
     tz: Tz,
     default_settings: &AppSettings,
 ) -> Result<TodayBatchResult, DailyError> {
-    let date = today_date_string(tz);
+    let today_date = Utc::now().with_timezone(&tz).date_naive();
+    let date = today_date.format("%Y-%m-%d").to_string();
     let batches_coll = daily_batches_collection(db);
     let settings = settings_collection(db)
         .find_one(doc! { "_id": APP_SETTINGS_ID })
@@ -220,6 +233,7 @@ pub async fn get_or_create_today_batch(
                 &settings.focus_topics,
                 target_cefr,
                 &excluded_ids,
+                today_date,
             );
             auto_generated = 1;
 
@@ -491,13 +505,44 @@ mod tests {
             None,
             true,
         );
+        let date = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
         let topic = pick_sparsest_topic(
             &[w1, w2, w3],
             &["food_drink".to_string(), "travel".to_string()],
             Cefr::A2,
             &HashSet::new(),
+            date,
         );
         assert_eq!(topic, "travel");
+    }
+
+    #[test]
+    fn pick_sparsest_topic_rotates_tied_topics_by_day_ordinal() {
+        let focus = vec![
+            "food_drink".to_string(),
+            "travel".to_string(),
+            "health".to_string(),
+        ];
+        // All 3 topics tie at count = 0.
+        // 2026-01-01 -> ordinal 1 -> 1 % 3 = 1 ("travel")
+        // 2026-01-02 -> ordinal 2 -> 2 % 3 = 2 ("health")
+        // 2026-01-03 -> ordinal 3 -> 3 % 3 = 0 ("food_drink")
+        let d1 = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+        let d3 = NaiveDate::from_ymd_opt(2026, 1, 3).unwrap();
+
+        assert_eq!(
+            pick_sparsest_topic(&[], &focus, Cefr::A2, &HashSet::new(), d1),
+            "travel"
+        );
+        assert_eq!(
+            pick_sparsest_topic(&[], &focus, Cefr::A2, &HashSet::new(), d2),
+            "health"
+        );
+        assert_eq!(
+            pick_sparsest_topic(&[], &focus, Cefr::A2, &HashSet::new(), d3),
+            "food_drink"
+        );
     }
 
     #[test]
@@ -561,6 +606,7 @@ mod tests {
         );
 
         let excluded: HashSet<ObjectId> = [food_excluded.id.unwrap()].into_iter().collect();
+        let date = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
         let topic = pick_sparsest_topic(
             &[
                 food_a2,
@@ -573,6 +619,7 @@ mod tests {
             &["food_drink".to_string(), "travel".to_string()],
             Cefr::A2,
             &excluded,
+            date,
         );
         assert_eq!(topic, "food_drink");
     }
