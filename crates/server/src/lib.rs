@@ -39,6 +39,11 @@ pub fn build_router(
         )
         .route("/api/words/enrich", post(routes::api::enrich_words))
         .route("/api/words/{id}", patch(routes::api::patch_word))
+        .route("/api/words/{id}/known", post(routes::api::post_word_known))
+        .route(
+            "/api/words/{id}/reset-progress",
+            post(routes::api::post_word_reset_progress),
+        )
         .route("/api/generate", post(routes::api::post_generate))
         .route(
             "/api/generate/accept",
@@ -86,8 +91,8 @@ mod tests {
     use service::{
         validate_settings_payload, CreateWordRequest, LearnCounts, LearnTodayResponse,
         LearnWordItem, ListWordsQuery, ListWordsResponse, PatchWordRequest, PlantWordRequest,
-        ProgressDto, ReviewDueItem, ReviewDueQuery, ReviewDueResponse, ReviewResultRequest,
-        SettingsPayload, TodayStatsResponse, TodayWordsResponse, WordDto,
+        ProgressDto, ProgressSummary, ReviewDueItem, ReviewDueQuery, ReviewDueResponse,
+        ReviewResultRequest, SettingsPayload, TodayStatsResponse, TodayWordsResponse, WordDto,
     };
     use std::collections::{BTreeMap, HashMap};
     use tokio::sync::Mutex;
@@ -159,6 +164,7 @@ mod tests {
                 enrich_attempts: 1,
                 created_at: now,
                 updated_at: now,
+                progress: None,
             };
             Self {
                 settings: Mutex::new(SettingsPayload {
@@ -166,6 +172,10 @@ mod tests {
                     target_cefr: "A2".to_string(),
                     track: "general".to_string(),
                     focus_topics: vec!["food_drink".to_string()],
+                    accent: "us".to_string(),
+                    audio_source: "memrise".to_string(),
+                    daily_review_cap: 50,
+                    session_chunk: 5,
                 }),
                 words: Mutex::new(vec![sample]),
                 progress: Mutex::new(HashMap::new()),
@@ -343,7 +353,18 @@ mod tests {
             &self,
             q: ListWordsQuery,
         ) -> Result<ListWordsResponse, error::ApiError> {
-            let words = self.words.lock().await.clone();
+            let mut words = self.words.lock().await.clone();
+            let prog = self.progress.lock().await.clone();
+            for w in &mut words {
+                if let Some(p) = prog.get(&w.id) {
+                    w.progress = Some(ProgressSummary {
+                        level: p.level,
+                        due_at: p.due_at,
+                        reps: p.reps,
+                        lapses: p.lapses,
+                    });
+                }
+            }
             let total = words.len() as u64;
             let mut stats = BTreeMap::new();
             stats.insert("B1".to_string(), total);
@@ -391,6 +412,7 @@ mod tests {
                 enrich_attempts: 0,
                 created_at: now,
                 updated_at: now,
+                progress: None,
             };
             list.push(dto.clone());
             Ok(dto)
@@ -410,6 +432,30 @@ mod tests {
             }
             if let Some(cefr) = req.cefr {
                 found.cefr = Some(cefr);
+            }
+            Ok(found.clone())
+        }
+
+        async fn mark_word_known(&self, id: &str) -> Result<WordDto, error::ApiError> {
+            let mut list = self.words.lock().await;
+            let Some(found) = list.iter_mut().find(|w| w.id == id) else {
+                return Err(error::ApiError::NotFound("not found".to_string()));
+            };
+            found.status = WordStatus::Known;
+            found.progress = None;
+            self.progress.lock().await.remove(id);
+            Ok(found.clone())
+        }
+
+        async fn reset_word_progress(&self, id: &str) -> Result<WordDto, error::ApiError> {
+            let mut list = self.words.lock().await;
+            let Some(found) = list.iter_mut().find(|w| w.id == id) else {
+                return Err(error::ApiError::NotFound("not found".to_string()));
+            };
+            self.progress.lock().await.remove(id);
+            found.progress = None;
+            if found.status == WordStatus::Learning {
+                found.status = WordStatus::Queued;
             }
             Ok(found.clone())
         }
@@ -896,5 +942,142 @@ mod tests {
         let sjson: serde_json::Value = serde_json::from_slice(&sbytes).unwrap();
         assert_eq!(sjson["reviewed"], 1);
         assert_eq!(sjson["streak"], 1);
+    }
+
+    #[tokio::test]
+    async fn settings_sprint2_validation_and_known_and_reset_progress_work() {
+        let mock = Arc::new(MockAppService::new());
+        // Plant word 1 so it has progress and status = learning
+        let _ = mock
+            .plant_word(PlantWordRequest {
+                word_id: "507f1f77bcf86cd799439011".to_string(),
+                result_id: "p-1".to_string(),
+                mistakes: 0,
+            })
+            .await
+            .unwrap();
+
+        let auth = BasicAuthConfig {
+            user: "me".to_string(),
+            password: "secret".to_string(),
+        };
+        let llm = Arc::new(LlmRouter::new(vec![Arc::new(DummyLlm)]).unwrap());
+        let svc: Arc<dyn AppService> = mock.clone();
+        let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+        let app = build_router(auth, llm, svc, web_dir);
+
+        // GET /api/words includes progress summary
+        let list_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/words")
+                    .header(header::AUTHORIZATION, auth_header())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let lbytes = axum::body::to_bytes(list_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let ljson: serde_json::Value = serde_json::from_slice(&lbytes).unwrap();
+        assert_eq!(ljson["items"][0]["progress"]["level"], 1);
+
+        // Out-of-range Sprint 2 settings -> 400
+        let bad_accent = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/api/settings")
+                    .header(header::AUTHORIZATION, auth_header())
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"daily_new_words":10,"target_cefr":"A2","track":"general","focus_topics":[],"accent":"au","audio_source":"memrise","daily_review_cap":50,"session_chunk":5}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_accent.status(), StatusCode::BAD_REQUEST);
+
+        let bad_chunk = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/api/settings")
+                    .header(header::AUTHORIZATION, auth_header())
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"daily_new_words":10,"target_cefr":"A2","track":"general","focus_topics":[],"accent":"gb","audio_source":"tts","daily_review_cap":100,"session_chunk":12}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_chunk.status(), StatusCode::BAD_REQUEST);
+
+        // reset-progress reverts learning -> queued and deletes progress
+        let reset_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/words/507f1f77bcf86cd799439011/reset-progress")
+                    .header(header::AUTHORIZATION, auth_header())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reset_resp.status(), StatusCode::OK);
+        let rbytes = axum::body::to_bytes(reset_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let rjson: serde_json::Value = serde_json::from_slice(&rbytes).unwrap();
+        assert_eq!(rjson["status"], "queued");
+        assert!(mock.progress.lock().await.is_empty());
+
+        // known sets status = known and deletes progress
+        let known_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/words/507f1f77bcf86cd799439011/known")
+                    .header(header::AUTHORIZATION, auth_header())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(known_resp.status(), StatusCode::OK);
+        let kbytes = axum::body::to_bytes(known_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let kjson: serde_json::Value = serde_json::from_slice(&kbytes).unwrap();
+        assert_eq!(kjson["status"], "known");
+
+        // reset-progress on known keeps status = known
+        let reset_known = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/words/507f1f77bcf86cd799439011/reset-progress")
+                    .header(header::AUTHORIZATION, auth_header())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reset_known.status(), StatusCode::OK);
+        let rkbytes = axum::body::to_bytes(reset_known.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let rkjson: serde_json::Value = serde_json::from_slice(&rkbytes).unwrap();
+        assert_eq!(rkjson["status"], "known");
     }
 }

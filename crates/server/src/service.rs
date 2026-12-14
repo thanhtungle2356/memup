@@ -12,8 +12,12 @@ use memup_core::{
     importers::prepedu::normalize_ipa,
     llm::router::LlmRouter,
     models::{
-        settings::APP_SETTINGS_ID, AppSettings, CefrSource, DailyStats, ExampleSentence,
-        MemriseMeta, Pattern, Progress, Word, WordSource, WordStatus,
+        settings::{
+            default_accent, default_audio_source, default_daily_review_cap, default_session_chunk,
+            APP_SETTINGS_ID,
+        },
+        AppSettings, CefrSource, DailyStats, ExampleSentence, MemriseMeta, Pattern, Progress, Word,
+        WordSource, WordStatus,
     },
     seed::patterns::default_patterns,
     services::{
@@ -38,6 +42,25 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use tracing::warn;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProgressSummary {
+    pub level: u8,
+    pub due_at: DateTime<Utc>,
+    pub reps: u32,
+    pub lapses: u32,
+}
+
+impl From<&Progress> for ProgressSummary {
+    fn from(p: &Progress) -> Self {
+        Self {
+            level: p.level,
+            due_at: p.due_at,
+            reps: p.reps,
+            lapses: p.lapses,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WordDto {
@@ -68,6 +91,7 @@ pub struct WordDto {
     pub enrich_attempts: u32,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    pub progress: Option<ProgressSummary>,
 }
 
 impl From<Word> for WordDto {
@@ -100,6 +124,7 @@ impl From<Word> for WordDto {
             enrich_attempts: w.enrich_attempts,
             created_at: w.created_at,
             updated_at: w.updated_at,
+            progress: None,
         }
     }
 }
@@ -256,6 +281,14 @@ pub struct SettingsPayload {
     pub target_cefr: String,
     pub track: String,
     pub focus_topics: Vec<String>,
+    #[serde(default = "default_accent")]
+    pub accent: String,
+    #[serde(default = "default_audio_source")]
+    pub audio_source: String,
+    #[serde(default = "default_daily_review_cap")]
+    pub daily_review_cap: u32,
+    #[serde(default = "default_session_chunk")]
+    pub session_chunk: u32,
 }
 
 impl From<AppSettings> for SettingsPayload {
@@ -265,6 +298,10 @@ impl From<AppSettings> for SettingsPayload {
             target_cefr: s.target_cefr,
             track: s.track,
             focus_topics: s.focus_topics,
+            accent: s.accent,
+            audio_source: s.audio_source,
+            daily_review_cap: s.daily_review_cap,
+            session_chunk: s.session_chunk,
         }
     }
 }
@@ -281,6 +318,8 @@ pub trait AppService: Send + Sync {
     async fn list_words(&self, q: ListWordsQuery) -> Result<ListWordsResponse, ApiError>;
     async fn create_word(&self, req: CreateWordRequest) -> Result<WordDto, ApiError>;
     async fn patch_word(&self, id: &str, req: PatchWordRequest) -> Result<WordDto, ApiError>;
+    async fn mark_word_known(&self, id: &str) -> Result<WordDto, ApiError>;
+    async fn reset_word_progress(&self, id: &str) -> Result<WordDto, ApiError>;
     async fn enrich_words(&self, ids: Vec<String>) -> Result<EnrichReport, ApiError>;
     async fn generate(
         &self,
@@ -791,6 +830,22 @@ impl AppService for MongoAppService {
             .await
             .map_err(|e| ApiError::Internal(e.to_string()))?;
 
+        // Fetch progress for all word IDs on the current page in one `$in` query.
+        let page_ids: Vec<ObjectId> = items.iter().filter_map(|w| w.id).collect();
+        let mut prog_by_word: HashMap<ObjectId, ProgressSummary> = HashMap::new();
+        if !page_ids.is_empty() {
+            let progs: Vec<Progress> = progress_collection(&self.db)
+                .find(doc! { "word_id": { "$in": &page_ids } })
+                .await
+                .map_err(|e| ApiError::Internal(e.to_string()))?
+                .try_collect()
+                .await
+                .map_err(|e| ApiError::Internal(e.to_string()))?;
+            for p in progs {
+                prog_by_word.insert(p.word_id, ProgressSummary::from(&p));
+            }
+        }
+
         // Compute counts by CEFR across the collection for the stats bar.
         let mut stats_by_cefr = BTreeMap::new();
         for level in Cefr::ALL {
@@ -801,8 +856,20 @@ impl AppService for MongoAppService {
             stats_by_cefr.insert(level.as_str().to_string(), count);
         }
 
+        let item_dtos: Vec<WordDto> = items
+            .into_iter()
+            .map(|w| {
+                let wid = w.id;
+                let mut dto = WordDto::from(w);
+                if let Some(id) = wid {
+                    dto.progress = prog_by_word.remove(&id);
+                }
+                dto
+            })
+            .collect();
+
         Ok(ListWordsResponse {
-            items: items.into_iter().map(WordDto::from).collect(),
+            items: item_dtos,
             total,
             page,
             page_size,
@@ -970,6 +1037,70 @@ impl AppService for MongoAppService {
         Ok(WordDto::from(updated))
     }
 
+    async fn mark_word_known(&self, id: &str) -> Result<WordDto, ApiError> {
+        let oid = ObjectId::parse_str(id)
+            .map_err(|_| ApiError::BadRequest(format!("invalid word id '{id}'")))?;
+        let coll = words_collection(&self.db);
+        let now_bson = bson::to_bson(&Utc::now()).map_err(|e| ApiError::Internal(e.to_string()))?;
+        let res = coll
+            .update_one(
+                doc! { "_id": oid },
+                doc! { "$set": { "status": "known", "updated_at": now_bson } },
+            )
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        if res.matched_count == 0 {
+            return Err(ApiError::NotFound(format!("word '{id}' not found")));
+        }
+
+        progress_collection(&self.db)
+            .delete_one(doc! { "word_id": oid })
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+
+        let updated = coll
+            .find_one(doc! { "_id": oid })
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?
+            .ok_or_else(|| ApiError::NotFound(format!("word '{id}' not found")))?;
+        Ok(WordDto::from(updated))
+    }
+
+    async fn reset_word_progress(&self, id: &str) -> Result<WordDto, ApiError> {
+        let oid = ObjectId::parse_str(id)
+            .map_err(|_| ApiError::BadRequest(format!("invalid word id '{id}'")))?;
+        let coll = words_collection(&self.db);
+        let existing = coll
+            .find_one(doc! { "_id": oid })
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?
+            .ok_or_else(|| ApiError::NotFound(format!("word '{id}' not found")))?;
+
+        progress_collection(&self.db)
+            .delete_one(doc! { "word_id": oid })
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+
+        // Only revert status to `queued` when currently `learning`; preserve `known` and `skip`.
+        if existing.status == WordStatus::Learning {
+            let now_bson =
+                bson::to_bson(&Utc::now()).map_err(|e| ApiError::Internal(e.to_string()))?;
+            coll.update_one(
+                doc! { "_id": oid },
+                doc! { "$set": { "status": "queued", "updated_at": now_bson } },
+            )
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        }
+
+        let updated = coll
+            .find_one(doc! { "_id": oid })
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?
+            .ok_or_else(|| ApiError::NotFound(format!("word '{id}' not found")))?;
+        Ok(WordDto::from(updated))
+    }
+
     async fn enrich_words(&self, ids: Vec<String>) -> Result<EnrichReport, ApiError> {
         let mut oids = Vec::with_capacity(ids.len());
         for raw in ids {
@@ -1041,10 +1172,10 @@ impl AppService for MongoAppService {
             target_cefr: validated.target_cefr.clone(),
             track: validated.track.clone(),
             focus_topics: validated.focus_topics.clone(),
-            accent: memup_core::models::settings::default_accent(),
-            audio_source: memup_core::models::settings::default_audio_source(),
-            daily_review_cap: memup_core::models::settings::default_daily_review_cap(),
-            session_chunk: memup_core::models::settings::default_session_chunk(),
+            accent: validated.accent.clone(),
+            audio_source: validated.audio_source.clone(),
+            daily_review_cap: validated.daily_review_cap,
+            session_chunk: validated.session_chunk,
         };
         let opts = ReplaceOptions::builder().upsert(true).build();
         settings_collection(&self.db)
@@ -1083,11 +1214,40 @@ pub fn validate_settings_payload(req: SettingsPayload) -> Result<SettingsPayload
         }
     }
 
+    let accent = req.accent.trim().to_ascii_lowercase();
+    if !matches!(accent.as_str(), "us" | "gb") {
+        return Err(ApiError::BadRequest(format!(
+            "invalid accent '{}'; expected 'us' or 'gb'",
+            req.accent
+        )));
+    }
+    let audio_source = req.audio_source.trim().to_ascii_lowercase();
+    if !matches!(audio_source.as_str(), "memrise" | "tts") {
+        return Err(ApiError::BadRequest(format!(
+            "invalid audio_source '{}'; expected 'memrise' or 'tts'",
+            req.audio_source
+        )));
+    }
+    if !(10..=200).contains(&req.daily_review_cap) {
+        return Err(ApiError::BadRequest(
+            "daily_review_cap must be between 10 and 200".to_string(),
+        ));
+    }
+    if !(3..=10).contains(&req.session_chunk) {
+        return Err(ApiError::BadRequest(
+            "session_chunk must be between 3 and 10".to_string(),
+        ));
+    }
+
     Ok(SettingsPayload {
         daily_new_words: req.daily_new_words,
         target_cefr: cefr.as_str().to_string(),
         track,
         focus_topics,
+        accent,
+        audio_source,
+        daily_review_cap: req.daily_review_cap,
+        session_chunk: req.session_chunk,
     })
 }
 

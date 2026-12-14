@@ -86,6 +86,20 @@ pub async fn patch_word(
     Ok(Json(svc.patch_word(&id, req).await?))
 }
 
+pub async fn post_word_known(
+    State(svc): State<Arc<dyn AppService>>,
+    Path(id): Path<String>,
+) -> Result<Json<WordDto>, ApiError> {
+    Ok(Json(svc.mark_word_known(&id).await?))
+}
+
+pub async fn post_word_reset_progress(
+    State(svc): State<Arc<dyn AppService>>,
+    Path(id): Path<String>,
+) -> Result<Json<WordDto>, ApiError> {
+    Ok(Json(svc.reset_word_progress(&id).await?))
+}
+
 #[derive(Debug, Deserialize)]
 pub struct EnrichWordsRequest {
     pub ids: Vec<String>,
