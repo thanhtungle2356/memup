@@ -17,6 +17,8 @@ pub struct DailyStats {
     pub pattern_first_try_correct: u32,
     #[serde(default)]
     pub ai_gradings: u32,
+    #[serde(default)]
+    pub mistakes_resolved: u32,
 }
 
 #[cfg(test)]
@@ -37,5 +39,6 @@ mod tests {
         assert_eq!(parsed.pattern_reviewed, 0);
         assert_eq!(parsed.pattern_first_try_correct, 0);
         assert_eq!(parsed.ai_gradings, 0);
+        assert_eq!(parsed.mistakes_resolved, 0);
     }
 }

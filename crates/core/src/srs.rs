@@ -150,6 +150,7 @@ pub fn plant_pattern(
         planted_at: now,
         last_reviewed_at: None,
         last_result_id: state.last_result_id,
+        last_resolve_result_id: None,
     }
 }
 

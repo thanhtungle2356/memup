@@ -152,6 +152,8 @@ mod tests {
         pattern_planted_count: Mutex<u32>,
         pattern_reviewed_count: Mutex<u32>,
         mistakes: Mutex<Vec<MistakeDto>>,
+        mistakes_resolved_count: Mutex<u32>,
+        seen_resolve_ids: Mutex<HashMap<String, String>>,
     }
 
     impl MockAppService {
@@ -219,6 +221,8 @@ mod tests {
                 pattern_planted_count: Mutex::new(0),
                 pattern_reviewed_count: Mutex::new(0),
                 mistakes: Mutex::new(Vec::new()),
+                mistakes_resolved_count: Mutex::new(0),
+                seen_resolve_ids: Mutex::new(HashMap::new()),
             }
         }
     }
@@ -378,6 +382,7 @@ mod tests {
             let reviewed = *self.reviewed_count.lock().await;
             let pattern_planted = *self.pattern_planted_count.lock().await;
             let pattern_reviewed = *self.pattern_reviewed_count.lock().await;
+            let mistakes_resolved = *self.mistakes_resolved_count.lock().await;
             let now = Utc::now();
             let patterns_due = self
                 .pattern_progress
@@ -394,7 +399,13 @@ mod tests {
                 accuracy: if reviewed == 0 { None } else { Some(1.0) },
                 due_now: 0,
                 due_tomorrow: 0,
-                streak: if planted + reviewed + pattern_planted + pattern_reviewed > 0 {
+                streak: if planted
+                    + reviewed
+                    + pattern_planted
+                    + pattern_reviewed
+                    + mistakes_resolved
+                    > 0
+                {
                     1
                 } else {
                     0
@@ -403,6 +414,7 @@ mod tests {
                 pattern_reviewed,
                 patterns_due,
                 ai_gradings_left,
+                mistakes_resolved,
             })
         }
 
@@ -676,25 +688,54 @@ mod tests {
             &self,
             req: PatternResultRequest,
         ) -> Result<PatternProgressDto, error::ApiError> {
-            if req.first_try_correct && !req.resolves_mistake_ids.is_empty() {
-                let mut ms = self.mistakes.lock().await;
-                for m in ms.iter_mut() {
-                    if m.pattern_code == req.pattern_code
-                        && req.resolves_mistake_ids.contains(&m.id)
-                        && m.resolved_at.is_none()
-                    {
-                        m.resolved_at = Some(Utc::now());
-                    }
-                }
-            }
             let mut map = self.pattern_progress.lock().await;
             let Some(existing) = map.get_mut(&req.pattern_code) else {
                 return Err(error::ApiError::NotFound(
                     "pattern progress not found".to_string(),
                 ));
             };
-            if req.resolve_only || existing.last_result_id == req.result_id {
+
+            if req.resolve_only {
+                let mut seen = self.seen_resolve_ids.lock().await;
+                if seen.get(&req.pattern_code).map(String::as_str) == Some(req.result_id.as_str()) {
+                    return Ok(existing.clone());
+                }
+                seen.insert(req.pattern_code.clone(), req.result_id.clone());
+                drop(seen);
+
+                if req.first_try_correct && !req.resolves_mistake_ids.is_empty() {
+                    let mut ms = self.mistakes.lock().await;
+                    let mut resolved = 0u32;
+                    for m in ms.iter_mut() {
+                        if m.pattern_code == req.pattern_code
+                            && req.resolves_mistake_ids.contains(&m.id)
+                            && m.resolved_at.is_none()
+                        {
+                            m.resolved_at = Some(Utc::now());
+                            resolved += 1;
+                        }
+                    }
+                    *self.mistakes_resolved_count.lock().await += resolved;
+                }
                 return Ok(existing.clone());
+            }
+
+            if existing.last_result_id == req.result_id {
+                return Ok(existing.clone());
+            }
+            if req.first_try_correct && !req.resolves_mistake_ids.is_empty() {
+                let mut ms = self.mistakes.lock().await;
+                let mut resolved = 0u32;
+                for m in ms.iter_mut() {
+                    if m.pattern_code == req.pattern_code
+                        && req.resolves_mistake_ids.contains(&m.id)
+                        && m.resolved_at.is_none()
+                    {
+                        m.resolved_at = Some(Utc::now());
+                        resolved += 1;
+                    }
+                }
+                *self.mistakes_resolved_count.lock().await += resolved;
             }
             if req.first_try_correct {
                 existing.level = (existing.level + 1).min(6);
@@ -1479,5 +1520,99 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bad_s3.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn resolve_only_preserves_srs_tracks_mistakes_resolved_keeps_streak_and_is_idempotent() {
+        let mock = Arc::new(MockAppService::new());
+        // Seed existing pattern_progress planted yesterday (so today's plant/review counts are 0).
+        let now = Utc::now();
+        let initial_due = now + chrono::Duration::days(3);
+        mock.pattern_progress.lock().await.insert(
+            "1@1".to_string(),
+            PatternProgressDto {
+                pattern_code: "1@1".to_string(),
+                level: 2,
+                due_at: initial_due,
+                reps: 1,
+                lapses: 0,
+                planted_at: now - chrono::Duration::days(2),
+                last_reviewed_at: Some(now - chrono::Duration::days(1)),
+                last_result_id: "prev-rev".to_string(),
+            },
+        );
+
+        let auth = BasicAuthConfig {
+            user: "me".to_string(),
+            password: "secret".to_string(),
+        };
+        let llm = Arc::new(LlmRouter::new(vec![Arc::new(DummyLlm)]).unwrap());
+        let svc: Arc<dyn AppService> = mock.clone();
+        let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+        let app = build_router(auth, llm, svc, web_dir);
+
+        // Create 1 mistake for 1@1
+        let mresp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/mistakes")
+                    .header(header::AUTHORIZATION, auth_header())
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"pattern_code":"1@1","exercise_kind":"compose","user_text":"I needing water","self_graded":true}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mresp.status(), StatusCode::CREATED);
+
+        // Call resolve_only twice with the same result_id
+        for _ in 0..2 {
+            let rresp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/patterns/result")
+                        .header(header::AUTHORIZATION, auth_header())
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            r#"{"pattern_code":"1@1","result_id":"res-only-1","first_try_correct":true,"resolves_mistake_ids":["m-1"],"resolve_only":true}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(rresp.status(), StatusCode::OK);
+        }
+
+        // SRS unchanged
+        let prog = mock.pattern_progress.lock().await["1@1"].clone();
+        assert_eq!(prog.level, 2);
+        assert_eq!(prog.reps, 1);
+        assert_eq!(prog.due_at, initial_due);
+        assert_eq!(prog.last_result_id, "prev-rev");
+
+        // pattern_reviewed unchanged, mistakes_resolved == 1 (idempotent), streak == 1
+        let stats_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/stats/today")
+                    .header(header::AUTHORIZATION, auth_header())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let sbytes = axum::body::to_bytes(stats_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let sjson: serde_json::Value = serde_json::from_slice(&sbytes).unwrap();
+        assert_eq!(sjson["pattern_reviewed"], 0);
+        assert_eq!(sjson["mistakes_resolved"], 1);
+        assert_eq!(sjson["streak"], 1);
     }
 }

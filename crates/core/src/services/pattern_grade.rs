@@ -143,6 +143,7 @@ impl<'a> GradeStore for MongoGradeStore<'a> {
                         "pattern_planted": 0u32,
                         "pattern_reviewed": 0u32,
                         "pattern_first_try_correct": 0u32,
+                        "mistakes_resolved": 0u32,
                     }
                 },
             )

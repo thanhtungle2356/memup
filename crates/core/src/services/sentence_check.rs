@@ -71,23 +71,35 @@ pub fn is_single_sentence(en: &str) -> bool {
     terminal_groups <= 1
 }
 
+/// Canonical regex signature for pattern `6@1` (`I'm + V-ing` for near-future plans).
+/// Exported as single source of truth so `matches_signature` can exclude `going to` (`5@1`).
+pub const PATTERN_6_1_SIGNATURE: &str = r"\b(i'm|i am|we're|we are|he's|she's|they're)\s+\w+ing\b";
+
 /// Case-insensitive regex match after normalizing curly apostrophes.
+/// Excludes `going to` future sentences when checking `6@1`'s signature.
 pub fn matches_signature(sig: &str, en: &str) -> bool {
     if sig.trim().is_empty() {
         return false;
     }
     let normalized = normalize_apostrophes(en);
+    if sig == PATTERN_6_1_SIGNATURE {
+        if let Ok(going_to) = RegexBuilder::new(r"\bgoing\s+to\b")
+            .case_insensitive(true)
+            .build()
+        {
+            if going_to.is_match(&normalized) {
+                return false;
+            }
+        }
+    }
     match RegexBuilder::new(sig).case_insensitive(true).build() {
         Ok(re) => re.is_match(&normalized),
         Err(_) => false,
     }
 }
 
-/// Pattern-aware signature check: avoids `6@1` (`I'm + V-ing`) falsely matching `5@1` (`going to`).
+/// Pattern-aware signature check delegating to `matches_signature`.
 pub fn matches_pattern_signature(p: &Pattern, en: &str) -> bool {
-    if p.code == "6@1" && matches_signature(r"\bgoing to\b", en) {
-        return false;
-    }
     matches_signature(&p.signature, en)
 }
 
@@ -307,9 +319,15 @@ mod tests {
             );
         }
 
-        // Also ensure 6@1 does not falsely match 5@1 ("going to")
+        // Directly verify matches_signature for 5@1 vs 6@1 with "going to"
+        let p5 = pattern_by_code("5@1");
         let p6 = pattern_by_code("6@1");
-        assert!(!matches_pattern_signature(&p6, "I'm going to cook dinner."));
+        assert!(matches_signature(&p5.signature, "I'm going to buy milk"));
+        assert!(!matches_signature(&p6.signature, "I'm going to buy milk"));
+        assert!(matches_signature(
+            &p6.signature,
+            "I'm meeting my friend tonight"
+        ));
     }
 
     #[test]

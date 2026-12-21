@@ -235,6 +235,7 @@ pub struct TodayStatsResponse {
     pub pattern_reviewed: u32,
     pub patterns_due: usize,
     pub ai_gradings_left: u32,
+    pub mistakes_resolved: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -885,6 +886,7 @@ impl AppService for MongoAppService {
         let mut pattern_planted = 0u32;
         let mut pattern_reviewed = 0u32;
         let mut ai_gradings_used = 0u32;
+        let mut mistakes_resolved = 0u32;
         let mut study_dates: Vec<NaiveDate> = Vec::new();
 
         for s in all_stats {
@@ -895,8 +897,11 @@ impl AppService for MongoAppService {
                 pattern_planted = s.pattern_planted;
                 pattern_reviewed = s.pattern_reviewed;
                 ai_gradings_used = s.ai_gradings;
+                mistakes_resolved = s.mistakes_resolved;
             }
-            if s.planted + s.reviewed + s.pattern_planted + s.pattern_reviewed > 0 {
+            if s.planted + s.reviewed + s.pattern_planted + s.pattern_reviewed + s.mistakes_resolved
+                > 0
+            {
                 if let Ok(parsed) = NaiveDate::parse_from_str(&s.date, "%Y-%m-%d") {
                     study_dates.push(parsed);
                 }
@@ -964,6 +969,7 @@ impl AppService for MongoAppService {
             pattern_reviewed,
             patterns_due,
             ai_gradings_left,
+            mistakes_resolved,
         })
     }
 
@@ -1538,6 +1544,7 @@ impl AppService for MongoAppService {
                                 "pattern_reviewed": 0u32,
                                 "pattern_first_try_correct": 0u32,
                                 "ai_gradings": 0u32,
+                                "mistakes_resolved": 0u32,
                             }
                         },
                     )
@@ -1571,29 +1578,6 @@ impl AppService for MongoAppService {
             ));
         }
 
-        // Resolve any associated mistakes belonging strictly to `pattern_code`.
-        if req.first_try_correct && !req.resolves_mistake_ids.is_empty() {
-            let oids: Vec<ObjectId> = req
-                .resolves_mistake_ids
-                .iter()
-                .filter_map(|s| ObjectId::parse_str(s.trim()).ok())
-                .collect();
-            if !oids.is_empty() {
-                let now_bson =
-                    bson::to_bson(&Utc::now()).map_err(|e| ApiError::Internal(e.to_string()))?;
-                let _ = mistakes_collection(&self.db)
-                    .update_many(
-                        doc! {
-                            "_id": { "$in": oids },
-                            "pattern_code": code,
-                            "resolved_at": bson::Bson::Null,
-                        },
-                        doc! { "$set": { "resolved_at": now_bson } },
-                    )
-                    .await;
-            }
-        }
-
         let coll = pattern_progress_collection(&self.db);
         let existing = coll
             .find_one(doc! { "pattern_code": code })
@@ -1603,12 +1587,74 @@ impl AppService for MongoAppService {
                 ApiError::NotFound(format!("pattern progress for '{code}' not found"))
             })?;
 
-        if req.resolve_only || existing.last_result_id == result_id {
+        let today = Utc::now().with_timezone(&self.tz).date_naive();
+        let date_str = today.format("%Y-%m-%d").to_string();
+
+        if req.resolve_only {
+            if existing.last_resolve_result_id.as_deref() == Some(result_id) {
+                return Ok(PatternProgressDto::from(existing));
+            }
+            // Idempotent atomic gate by result_id without modifying any SRS field.
+            let gated = coll
+                .find_one_and_update(
+                    doc! { "pattern_code": code, "last_resolve_result_id": { "$ne": result_id } },
+                    doc! { "$set": { "last_resolve_result_id": result_id } },
+                )
+                .await
+                .map_err(|e| ApiError::Internal(e.to_string()))?;
+
+            if gated.is_some() && req.first_try_correct && !req.resolves_mistake_ids.is_empty() {
+                let oids: Vec<ObjectId> = req
+                    .resolves_mistake_ids
+                    .iter()
+                    .filter_map(|s| ObjectId::parse_str(s.trim()).ok())
+                    .collect();
+                if !oids.is_empty() {
+                    let now_bson = bson::to_bson(&Utc::now())
+                        .map_err(|e| ApiError::Internal(e.to_string()))?;
+                    let res = mistakes_collection(&self.db)
+                        .update_many(
+                            doc! {
+                                "_id": { "$in": oids },
+                                "pattern_code": code,
+                                "resolved_at": bson::Bson::Null,
+                            },
+                            doc! { "$set": { "resolved_at": now_bson } },
+                        )
+                        .await
+                        .map_err(|e| ApiError::Internal(e.to_string()))?;
+
+                    if res.modified_count > 0 {
+                        let opts = UpdateOptions::builder().upsert(true).build();
+                        let _ = daily_stats_collection(&self.db)
+                            .update_one(
+                                doc! { "date": &date_str },
+                                doc! {
+                                    "$inc": { "mistakes_resolved": res.modified_count as u32 },
+                                    "$setOnInsert": {
+                                        "date": &date_str,
+                                        "planted": 0u32,
+                                        "reviewed": 0u32,
+                                        "review_first_try_correct": 0u32,
+                                        "pattern_planted": 0u32,
+                                        "pattern_reviewed": 0u32,
+                                        "pattern_first_try_correct": 0u32,
+                                        "ai_gradings": 0u32,
+                                    }
+                                },
+                            )
+                            .with_options(opts)
+                            .await;
+                    }
+                }
+            }
             return Ok(PatternProgressDto::from(existing));
         }
 
-        let today = Utc::now().with_timezone(&self.tz).date_naive();
-        let date_str = today.format("%Y-%m-%d").to_string();
+        if existing.last_result_id == result_id {
+            return Ok(PatternProgressDto::from(existing));
+        }
+
         let next =
             srs::apply_pattern_review(&existing, req.first_try_correct, today, self.tz, result_id);
 
@@ -1635,6 +1681,32 @@ impl AppService for MongoAppService {
             .map_err(|e| ApiError::Internal(e.to_string()))?;
 
         if updated.is_some() {
+            let mut resolved_count = 0u32;
+            if req.first_try_correct && !req.resolves_mistake_ids.is_empty() {
+                let oids: Vec<ObjectId> = req
+                    .resolves_mistake_ids
+                    .iter()
+                    .filter_map(|s| ObjectId::parse_str(s.trim()).ok())
+                    .collect();
+                if !oids.is_empty() {
+                    let now_bson = bson::to_bson(&Utc::now())
+                        .map_err(|e| ApiError::Internal(e.to_string()))?;
+                    if let Ok(res) = mistakes_collection(&self.db)
+                        .update_many(
+                            doc! {
+                                "_id": { "$in": oids },
+                                "pattern_code": code,
+                                "resolved_at": bson::Bson::Null,
+                            },
+                            doc! { "$set": { "resolved_at": now_bson } },
+                        )
+                        .await
+                    {
+                        resolved_count = res.modified_count as u32;
+                    }
+                }
+            }
+
             let correct_inc: u32 = if req.first_try_correct { 1 } else { 0 };
             let opts = UpdateOptions::builder().upsert(true).build();
             let _ = daily_stats_collection(&self.db)
@@ -1644,6 +1716,7 @@ impl AppService for MongoAppService {
                         "$inc": {
                             "pattern_reviewed": 1u32,
                             "pattern_first_try_correct": correct_inc,
+                            "mistakes_resolved": resolved_count,
                         },
                         "$setOnInsert": {
                             "date": &date_str,

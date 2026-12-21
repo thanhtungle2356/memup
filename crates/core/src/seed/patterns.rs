@@ -1,6 +1,9 @@
-use crate::db::{intents_collection, patterns_collection, sentences_collection, DbError};
+use crate::db::{
+    intents_collection, patterns_collection, sentences_collection, DbError, COLL_PATTERNS,
+};
 use crate::models::{ExampleSentence, Intent, Pattern, Register, Sentence, SentenceSource};
-use bson::doc;
+use crate::services::sentence_check::PATTERN_6_1_SIGNATURE;
+use bson::{doc, Document};
 use chrono::Utc;
 use mongodb::{options::UpdateOptions, Database};
 use tracing::info;
@@ -211,7 +214,7 @@ pub fn default_patterns() -> Vec<Pattern> {
             fits_pos: vec!["verb".to_string()],
             intent: "share_plans".to_string(),
             register: Register::Neutral,
-            signature: r"\b(i'm|i am|we're|we are|he's|she's|they're)\s+\w+ing\b".to_string(),
+            signature: PATTERN_6_1_SIGNATURE.to_string(),
             note_vi: "Dùng cho lịch hẹn hoặc kế hoạch đã chốt thời gian/địa điểm cụ thể, thường đi kèm mốc thời gian tương lai.".to_string(),
         },
         Pattern {
@@ -517,24 +520,146 @@ pub async fn seed_patterns(db: &Database) -> Result<SeedReport, DbError> {
     Ok(report)
 }
 
-/// Auto-seed intents, patterns, and seed sentences on server startup if missing or outdated.
-pub async fn ensure_patterns_seeded(db: &Database) -> Result<(), DbError> {
-    let pat_empty = patterns_collection(db).estimated_document_count().await? == 0;
-    let intents_empty = intents_collection(db).estimated_document_count().await? == 0;
-    let missing_intent_field = patterns_collection(db)
-        .find_one(doc! {
-            "$or": [
-                { "intent": { "$exists": false } },
-                { "intent": "" },
-                { "signature": { "$exists": false } },
-            ]
-        })
-        .await?
-        .is_some();
+/// Compute a `$set` document containing ONLY fields missing or empty in `existing`.
+/// Never overwrites existing non-empty `intent`, `register`, `signature`, or `note_vi`.
+pub fn compute_pattern_backfill_doc(
+    existing: &Document,
+    default: &Pattern,
+) -> (Document, Vec<&'static str>) {
+    let mut set_doc = Document::new();
+    let mut changed = Vec::new();
 
-    if pat_empty || intents_empty || missing_intent_field {
-        seed_patterns(db).await?;
+    let is_missing_or_empty = |key: &str| -> bool {
+        match existing.get_str(key) {
+            Ok(val) => val.trim().is_empty(),
+            Err(_) => true,
+        }
+    };
+
+    if is_missing_or_empty("intent") {
+        set_doc.insert("intent", &default.intent);
+        changed.push("intent");
     }
+    if is_missing_or_empty("register") {
+        set_doc.insert("register", default.register.as_str());
+        changed.push("register");
+    }
+    if is_missing_or_empty("signature") {
+        set_doc.insert("signature", &default.signature);
+        changed.push("signature");
+    }
+    if is_missing_or_empty("note_vi") {
+        set_doc.insert("note_vi", &default.note_vi);
+        changed.push("note_vi");
+    }
+
+    (set_doc, changed)
+}
+
+/// Auto-seed intents, patterns, and seed sentences on server startup without overwriting
+/// any customized `note_vi`, `intent`, `register`, or `signature` already present in MongoDB.
+/// Logs every collection/document change performed.
+pub async fn ensure_patterns_seeded(db: &Database) -> Result<(), DbError> {
+    // 1. Intents: insert missing intents only ($setOnInsert), never overwrite existing ones.
+    let intent_coll = intents_collection(db);
+    let mut intents_inserted = Vec::new();
+    for intent in default_intents() {
+        let opts = UpdateOptions::builder().upsert(true).build();
+        let res = intent_coll
+            .update_one(
+                doc! { "code": &intent.code },
+                doc! {
+                    "$setOnInsert": {
+                        "code": &intent.code,
+                        "name_vi": &intent.name_vi,
+                        "goal_vi": &intent.goal_vi,
+                        "order": intent.order as i32,
+                        "level": intent.level as i32,
+                        "patterns": &intent.patterns,
+                    }
+                },
+            )
+            .with_options(opts)
+            .await?;
+        if res.upserted_id.is_some() {
+            intents_inserted.push(intent.code);
+        }
+    }
+    if !intents_inserted.is_empty() {
+        info!(intents = ?intents_inserted, "ensure_patterns_seeded: inserted missing intents");
+    }
+
+    // 2. Patterns: insert missing patterns, or backfill ONLY missing/empty fields on existing ones.
+    let raw_patterns = db.collection::<Document>(COLL_PATTERNS);
+    let pat_coll = patterns_collection(db);
+    let mut patterns_inserted = Vec::new();
+    for default in default_patterns() {
+        match raw_patterns
+            .find_one(doc! { "code": &default.code })
+            .await?
+        {
+            None => {
+                pat_coll.insert_one(&default).await?;
+                patterns_inserted.push(default.code);
+            }
+            Some(existing_doc) => {
+                let (set_doc, changed) = compute_pattern_backfill_doc(&existing_doc, &default);
+                if !set_doc.is_empty() {
+                    raw_patterns
+                        .update_one(doc! { "code": &default.code }, doc! { "$set": set_doc })
+                        .await?;
+                    info!(
+                        pattern_code = %default.code,
+                        fields = ?changed,
+                        "ensure_patterns_seeded: backfilled missing pattern fields"
+                    );
+                }
+            }
+        }
+    }
+    if !patterns_inserted.is_empty() {
+        info!(patterns = ?patterns_inserted, "ensure_patterns_seeded: inserted missing patterns");
+    }
+
+    // 3. Seed sentences: insert missing seed sentences only ($setOnInsert).
+    let sent_coll = sentences_collection(db);
+    let mut sentences_inserted = 0usize;
+    for s in default_seed_sentences() {
+        let now_bson = bson::to_bson(&s.created_at).unwrap_or(bson::Bson::Null);
+        let opts = UpdateOptions::builder().upsert(true).build();
+        let res = sent_coll
+            .update_one(
+                doc! { "en_key": &s.en_key },
+                doc! {
+                    "$setOnInsert": {
+                        "pattern_code": &s.pattern_code,
+                        "intent": &s.intent,
+                        "register": s.register.as_str(),
+                        "en": &s.en,
+                        "en_key": &s.en_key,
+                        "vi": &s.vi,
+                        "context_vi": &s.context_vi,
+                        "target_word_id": bson::Bson::Null,
+                        "target_form": bson::Bson::Null,
+                        "cefr": s.cefr.as_deref().unwrap_or("A1"),
+                        "source": "seed",
+                        "created_at": now_bson,
+                    }
+                },
+            )
+            .with_options(opts)
+            .await?;
+        if res.upserted_id.is_some() {
+            sentences_inserted += 1;
+        }
+    }
+    if sentences_inserted > 0 {
+        info!(
+            count = sentences_inserted,
+            "ensure_patterns_seeded: inserted missing seed sentences"
+        );
+    }
+
     Ok(())
 }
 
@@ -633,5 +758,52 @@ mod tests {
                 s.pattern_code
             );
         }
+    }
+
+    #[test]
+    fn compute_pattern_backfill_preserves_custom_note_vi_and_fills_only_missing_fields() {
+        let default_p2 = default_patterns()
+            .into_iter()
+            .find(|p| p.code == "2@1")
+            .unwrap();
+
+        // Case 1: Sprint 1 doc missing all 4 new fields -> backfills all 4.
+        let sprint1_doc = doc! {
+            "code": "2@1",
+            "name_vi": "Nêu mong muốn lịch sự",
+            "structure": "I'd like + N / to V",
+        };
+        let (set_all, changed_all) = compute_pattern_backfill_doc(&sprint1_doc, &default_p2);
+        assert_eq!(
+            changed_all,
+            vec!["intent", "register", "signature", "note_vi"]
+        );
+        assert_eq!(set_all.get_str("intent").unwrap(), "state_need");
+        assert_eq!(set_all.get_str("register").unwrap(), "polite");
+        assert_eq!(set_all.get_str("signature").unwrap(), default_p2.signature);
+        assert_eq!(set_all.get_str("note_vi").unwrap(), default_p2.note_vi);
+
+        // Case 2: Doc already has custom note_vi & intent -> only missing register/signature filled; custom note_vi preserved.
+        let custom_doc = doc! {
+            "code": "2@1",
+            "intent": "custom_intent",
+            "note_vi": "Ghi chú tùy chỉnh của PO",
+        };
+        let (set_partial, changed_partial) = compute_pattern_backfill_doc(&custom_doc, &default_p2);
+        assert_eq!(changed_partial, vec!["register", "signature"]);
+        assert!(!set_partial.contains_key("note_vi"));
+        assert!(!set_partial.contains_key("intent"));
+
+        // Case 3: Fully populated doc with custom note_vi -> no-op.
+        let full_custom = doc! {
+            "code": "2@1",
+            "intent": "state_need",
+            "register": "polite",
+            "signature": r"\bi'd like\b",
+            "note_vi": "Ghi chú tùy chỉnh của PO",
+        };
+        let (set_none, changed_none) = compute_pattern_backfill_doc(&full_custom, &default_p2);
+        assert!(set_none.is_empty());
+        assert!(changed_none.is_empty());
     }
 }

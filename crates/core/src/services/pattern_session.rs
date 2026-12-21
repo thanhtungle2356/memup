@@ -1069,6 +1069,7 @@ mod tests {
             planted_at: now - Duration::days(5),
             last_reviewed_at: None,
             last_result_id: "r0".to_string(),
+            last_resolve_result_id: None,
         }
     }
 

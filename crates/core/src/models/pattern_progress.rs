@@ -14,4 +14,6 @@ pub struct PatternProgress {
     #[serde(default)]
     pub last_reviewed_at: Option<DateTime<Utc>>,
     pub last_result_id: String,
+    #[serde(default)]
+    pub last_resolve_result_id: Option<String>,
 }
