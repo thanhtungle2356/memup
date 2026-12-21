@@ -6,6 +6,7 @@ pub mod pattern;
 pub mod pattern_progress;
 pub mod progress;
 pub mod sentence;
+pub mod session;
 pub mod settings;
 pub mod word;
 
@@ -17,5 +18,6 @@ pub use pattern::{Pattern, Register};
 pub use pattern_progress::PatternProgress;
 pub use progress::Progress;
 pub use sentence::{Sentence, SentenceSource};
+pub use session::Session;
 pub use settings::AppSettings;
 pub use word::{CefrSource, ExampleSentence, MemriseMeta, Word, WordSource, WordStatus};

@@ -1,10 +1,11 @@
 use crate::config::AppConfig;
 use crate::models::{
     AppSettings, DailyBatch, DailyStats, Intent, Mistake, Pattern, PatternProgress, Progress,
-    Sentence, Word,
+    Sentence, Session, Word,
 };
 use bson::doc;
 use mongodb::{options::IndexOptions, Client, Collection, Database, IndexModel};
+use std::time::Duration;
 use thiserror::Error;
 use tracing::info;
 
@@ -18,6 +19,7 @@ pub const COLL_DAILY_BATCHES: &str = "daily_batches";
 pub const COLL_SETTINGS: &str = "settings";
 pub const COLL_PROGRESS: &str = "progress";
 pub const COLL_DAILY_STATS: &str = "daily_stats";
+pub const COLL_SESSIONS: &str = "sessions";
 
 #[derive(Debug, Error)]
 pub enum DbError {
@@ -71,6 +73,10 @@ pub fn progress_collection(db: &Database) -> Collection<Progress> {
 
 pub fn daily_stats_collection(db: &Database) -> Collection<DailyStats> {
     db.collection(COLL_DAILY_STATS)
+}
+
+pub fn sessions_collection(db: &Database) -> Collection<Session> {
+    db.collection(COLL_SESSIONS)
 }
 
 /// Build the full list of index definitions for `words`.
@@ -162,6 +168,26 @@ pub fn daily_stats_index_models() -> Vec<IndexModel> {
         .build()]
 }
 
+pub fn session_index_models() -> Vec<IndexModel> {
+    vec![
+        IndexModel::builder()
+            .keys(doc! { "token_hash": 1 })
+            .options(IndexOptions::builder().unique(true).build())
+            .build(),
+        IndexModel::builder()
+            .keys(doc! { "expires_at": 1 })
+            .options(
+                IndexOptions::builder()
+                    .expire_after(Duration::from_secs(0))
+                    .build(),
+            )
+            .build(),
+        IndexModel::builder()
+            .keys(doc! { "email": 1, "created_at": -1 })
+            .build(),
+    ]
+}
+
 /// Create all required indexes idempotently. Safe to call on every startup.
 pub async fn ensure_indexes(db: &Database) -> Result<(), DbError> {
     words_collection(db)
@@ -190,6 +216,9 @@ pub async fn ensure_indexes(db: &Database) -> Result<(), DbError> {
         .await?;
     daily_stats_collection(db)
         .create_indexes(daily_stats_index_models())
+        .await?;
+    sessions_collection(db)
+        .create_indexes(session_index_models())
         .await?;
     info!("indexes ensured");
     Ok(())
@@ -275,5 +304,19 @@ mod tests {
         assert_eq!(m.len(), 2);
         assert_eq!(m[0].keys, doc! { "resolved_at": 1, "created_at": 1 });
         assert_eq!(m[1].keys, doc! { "pattern_code": 1, "word_id": 1 });
+    }
+
+    #[test]
+    fn session_indexes_include_unique_token_hash_and_ttl() {
+        let s = session_index_models();
+        assert_eq!(s.len(), 3);
+        assert_eq!(s[0].keys, doc! { "token_hash": 1 });
+        assert_eq!(s[0].options.as_ref().and_then(|o| o.unique), Some(true));
+        assert_eq!(s[1].keys, doc! { "expires_at": 1 });
+        assert_eq!(
+            s[1].options.as_ref().and_then(|o| o.expire_after),
+            Some(Duration::from_secs(0))
+        );
+        assert_eq!(s[2].keys, doc! { "email": 1, "created_at": -1 });
     }
 }
