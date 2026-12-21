@@ -3,6 +3,7 @@ pub mod distractors;
 pub mod enrichment;
 pub mod generator;
 pub mod labeling;
+pub mod pattern_grade;
 pub mod pattern_session;
 pub mod sentence_bank;
 pub mod sentence_check;

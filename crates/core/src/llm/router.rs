@@ -71,6 +71,10 @@ impl LlmRouter {
         Self::new(ordered)
     }
 
+    pub fn provider_names(&self) -> Vec<&'static str> {
+        self.providers.iter().map(|p| p.name()).collect()
+    }
+
     pub async fn complete(
         &self,
         system: &str,
