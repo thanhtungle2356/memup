@@ -1,8 +1,10 @@
 use crate::error::ApiError;
 use crate::service::{
-    AppService, CreateWordRequest, LearnTodayResponse, ListWordsQuery, ListWordsResponse,
-    PatchWordRequest, PlantWordRequest, ProgressDto, ReviewDueQuery, ReviewDueResponse,
-    ReviewResultRequest, SettingsPayload, TodayStatsResponse, TodayWordsResponse, WordDto,
+    AppService, CreateMistakeRequest, CreateWordRequest, IntentsResponse, LearnTodayResponse,
+    ListMistakesQuery, ListMistakesResponse, ListWordsQuery, ListWordsResponse, MistakeDto,
+    PatchWordRequest, PatternDto, PatternProgressDto, PatternResultRequest, PlantPatternRequest,
+    PlantWordRequest, ProgressDto, ReviewDueQuery, ReviewDueResponse, ReviewResultRequest,
+    SettingsPayload, TodayStatsResponse, TodayWordsResponse, WordDto,
 };
 use axum::{
     extract::{Path, Query, State},
@@ -10,10 +12,11 @@ use axum::{
     Json,
 };
 use memup_core::{
-    models::Pattern,
     services::{
         enrichment::EnrichReport,
         generator::{AcceptReport, GeneratedItem},
+        pattern_grade::{GradeRequest, GradeResponse},
+        pattern_session::PatternSessionResponse,
     },
     taxonomy::{is_valid_topic, is_valid_track, taxonomy_payload, Cefr, TaxonomyResponse},
 };
@@ -178,7 +181,13 @@ pub async fn post_generate_accept(
 
 #[derive(Debug, Serialize)]
 pub struct PatternsResponse {
-    pub items: Vec<Pattern>,
+    pub items: Vec<PatternDto>,
+}
+
+pub async fn get_intents(
+    State(svc): State<Arc<dyn AppService>>,
+) -> Result<Json<IntentsResponse>, ApiError> {
+    Ok(Json(svc.list_intents().await?))
 }
 
 pub async fn get_patterns(
@@ -186,6 +195,48 @@ pub async fn get_patterns(
 ) -> Result<Json<PatternsResponse>, ApiError> {
     let items = svc.list_patterns().await?;
     Ok(Json(PatternsResponse { items }))
+}
+
+pub async fn get_patterns_session(
+    State(svc): State<Arc<dyn AppService>>,
+) -> Result<Json<PatternSessionResponse>, ApiError> {
+    Ok(Json(svc.pattern_session().await?))
+}
+
+pub async fn post_patterns_grade(
+    State(svc): State<Arc<dyn AppService>>,
+    Json(req): Json<GradeRequest>,
+) -> Result<Json<GradeResponse>, ApiError> {
+    Ok(Json(svc.grade_pattern(req).await?))
+}
+
+pub async fn post_patterns_plant(
+    State(svc): State<Arc<dyn AppService>>,
+    Json(req): Json<PlantPatternRequest>,
+) -> Result<Json<PatternProgressDto>, ApiError> {
+    Ok(Json(svc.plant_pattern(req).await?))
+}
+
+pub async fn post_patterns_result(
+    State(svc): State<Arc<dyn AppService>>,
+    Json(req): Json<PatternResultRequest>,
+) -> Result<Json<PatternProgressDto>, ApiError> {
+    Ok(Json(svc.submit_pattern_result(req).await?))
+}
+
+pub async fn post_mistakes(
+    State(svc): State<Arc<dyn AppService>>,
+    Json(req): Json<CreateMistakeRequest>,
+) -> Result<(StatusCode, Json<MistakeDto>), ApiError> {
+    let created = svc.create_mistake(req).await?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+pub async fn get_mistakes(
+    State(svc): State<Arc<dyn AppService>>,
+    Query(query): Query<ListMistakesQuery>,
+) -> Result<Json<ListMistakesResponse>, ApiError> {
+    Ok(Json(svc.list_mistakes(query).await?))
 }
 
 pub async fn get_settings(

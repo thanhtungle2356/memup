@@ -49,7 +49,22 @@ pub fn build_router(
             "/api/generate/accept",
             post(routes::api::post_generate_accept),
         )
+        .route("/api/intents", get(routes::api::get_intents))
         .route("/api/patterns", get(routes::api::get_patterns))
+        .route(
+            "/api/patterns/session",
+            get(routes::api::get_patterns_session),
+        )
+        .route("/api/patterns/grade", post(routes::api::post_patterns_grade))
+        .route("/api/patterns/plant", post(routes::api::post_patterns_plant))
+        .route(
+            "/api/patterns/result",
+            post(routes::api::post_patterns_result),
+        )
+        .route(
+            "/api/mistakes",
+            get(routes::api::get_mistakes).post(routes::api::post_mistakes),
+        )
         .route(
             "/api/settings",
             get(routes::api::get_settings).put(routes::api::put_settings),
@@ -80,19 +95,24 @@ mod tests {
     use chrono::Utc;
     use memup_core::{
         llm::{LlmError, LlmProvider},
-        models::{ExampleSentence, Pattern, WordSource, WordStatus},
-        seed::patterns::default_patterns,
+        models::{ExampleSentence, WordSource, WordStatus},
+        seed::patterns::{default_intents, default_patterns},
         services::{
             enrichment::EnrichReport,
             generator::{AcceptReport, GeneratedItem},
+            pattern_grade::{GradeRequest, GradeResponse},
+            pattern_session::{PatternSessionCounts, PatternSessionResponse},
         },
         taxonomy::{normalize_word_key, Cefr},
     };
     use service::{
-        validate_settings_payload, CreateWordRequest, LearnCounts, LearnTodayResponse,
-        LearnWordItem, ListWordsQuery, ListWordsResponse, PatchWordRequest, PlantWordRequest,
-        ProgressDto, ProgressSummary, ReviewDueItem, ReviewDueQuery, ReviewDueResponse,
-        ReviewResultRequest, SettingsPayload, TodayStatsResponse, TodayWordsResponse, WordDto,
+        validate_settings_payload, CreateMistakeRequest, CreateWordRequest, IntentDto,
+        IntentPatternItem, IntentsResponse, LearnCounts, LearnTodayResponse, LearnWordItem,
+        ListMistakesQuery, ListMistakesResponse, ListWordsQuery, ListWordsResponse, MistakeDto,
+        PatchWordRequest, PatternDto, PatternProgressDto, PatternResultRequest,
+        PlantPatternRequest, PlantWordRequest, ProgressDto, ProgressSummary, ReviewDueItem,
+        ReviewDueQuery, ReviewDueResponse, ReviewResultRequest, SettingsPayload,
+        TodayStatsResponse, TodayWordsResponse, WordDto,
     };
     use std::collections::{BTreeMap, HashMap};
     use tokio::sync::Mutex;
@@ -122,6 +142,10 @@ mod tests {
         progress: Mutex<HashMap<String, ProgressDto>>,
         planted_count: Mutex<u32>,
         reviewed_count: Mutex<u32>,
+        pattern_progress: Mutex<HashMap<String, PatternProgressDto>>,
+        pattern_planted_count: Mutex<u32>,
+        pattern_reviewed_count: Mutex<u32>,
+        mistakes: Mutex<Vec<MistakeDto>>,
     }
 
     impl MockAppService {
@@ -176,11 +200,19 @@ mod tests {
                     audio_source: "memrise".to_string(),
                     daily_review_cap: 50,
                     session_chunk: 5,
+                    new_patterns_per_day: 1,
+                    pattern_session_size: 10,
+                    ai_grading_daily_cap: 60,
+                    min_words_per_new_pattern: 3,
                 }),
                 words: Mutex::new(vec![sample]),
                 progress: Mutex::new(HashMap::new()),
                 planted_count: Mutex::new(0),
                 reviewed_count: Mutex::new(0),
+                pattern_progress: Mutex::new(HashMap::new()),
+                pattern_planted_count: Mutex::new(0),
+                pattern_reviewed_count: Mutex::new(0),
+                mistakes: Mutex::new(Vec::new()),
             }
         }
     }
@@ -338,6 +370,17 @@ mod tests {
         async fn stats_today(&self) -> Result<TodayStatsResponse, error::ApiError> {
             let planted = *self.planted_count.lock().await;
             let reviewed = *self.reviewed_count.lock().await;
+            let pattern_planted = *self.pattern_planted_count.lock().await;
+            let pattern_reviewed = *self.pattern_reviewed_count.lock().await;
+            let now = Utc::now();
+            let patterns_due = self
+                .pattern_progress
+                .lock()
+                .await
+                .values()
+                .filter(|p| p.due_at <= now)
+                .count();
+            let ai_gradings_left = self.settings.lock().await.ai_grading_daily_cap;
             Ok(TodayStatsResponse {
                 date: "2026-12-14".to_string(),
                 planted,
@@ -345,7 +388,15 @@ mod tests {
                 accuracy: if reviewed == 0 { None } else { Some(1.0) },
                 due_now: 0,
                 due_tomorrow: 0,
-                streak: if planted + reviewed > 0 { 1 } else { 0 },
+                streak: if planted + reviewed + pattern_planted + pattern_reviewed > 0 {
+                    1
+                } else {
+                    0
+                },
+                pattern_planted,
+                pattern_reviewed,
+                patterns_due,
+                ai_gradings_left,
             })
         }
 
@@ -504,8 +555,196 @@ mod tests {
             })
         }
 
-        async fn list_patterns(&self) -> Result<Vec<Pattern>, error::ApiError> {
-            Ok(default_patterns())
+        async fn list_intents(&self) -> Result<IntentsResponse, error::ApiError> {
+            let patterns = self.list_patterns().await?;
+            let pat_map: HashMap<String, PatternDto> =
+                patterns.into_iter().map(|p| (p.code.clone(), p)).collect();
+            let intents = default_intents()
+                .into_iter()
+                .map(|i| IntentDto {
+                    code: i.code,
+                    name_vi: i.name_vi,
+                    goal_vi: i.goal_vi,
+                    order: i.order,
+                    level: i.level,
+                    patterns: i
+                        .patterns
+                        .iter()
+                        .filter_map(|c| pat_map.get(c))
+                        .map(|p| IntentPatternItem {
+                            code: p.code.clone(),
+                            name_vi: p.name_vi.clone(),
+                            structure: p.structure.clone(),
+                            register: p.register,
+                            note_vi: p.note_vi.clone(),
+                            examples: p.examples.clone(),
+                            progress: p.progress.clone(),
+                            available_words: p.available_words,
+                        })
+                        .collect(),
+                })
+                .collect();
+            Ok(IntentsResponse { intents })
+        }
+
+        async fn list_patterns(&self) -> Result<Vec<PatternDto>, error::ApiError> {
+            let pprog = self.pattern_progress.lock().await.clone();
+            Ok(default_patterns()
+                .into_iter()
+                .map(|p| PatternDto {
+                    progress: pprog.get(&p.code).cloned(),
+                    available_words: if p.code == "1@1" { 3 } else { 0 },
+                    code: p.code,
+                    name_vi: p.name_vi,
+                    structure: p.structure,
+                    examples: p.examples,
+                    level: p.level,
+                    cefr_range: p.cefr_range,
+                    fits_pos: p.fits_pos,
+                    intent: p.intent,
+                    register: p.register,
+                    note_vi: p.note_vi,
+                })
+                .collect())
+        }
+
+        async fn pattern_session(&self) -> Result<PatternSessionResponse, error::ApiError> {
+            Ok(PatternSessionResponse {
+                date: "2026-12-21".to_string(),
+                new_pattern: None,
+                items: vec![],
+                counts: PatternSessionCounts {
+                    total: 0,
+                    new_pattern_items: 0,
+                    mistake_items: 0,
+                    due_items: 0,
+                    extra_items: 0,
+                },
+                empty_reason: Some("no planted words".to_string()),
+            })
+        }
+
+        async fn grade_pattern(&self, req: GradeRequest) -> Result<GradeResponse, error::ApiError> {
+            if req.user_text.split_whitespace().count() < 2 {
+                return Err(error::ApiError::BadRequest("too short".to_string()));
+            }
+            Ok(GradeResponse {
+                source: "ai".to_string(),
+                correct: Some(true),
+                uses_pattern: Some(true),
+                uses_target_word: Some(true),
+                corrected: req.user_text,
+                explain_vi: String::new(),
+                error_tags: vec![],
+                mistake_id: None,
+                reference: None,
+                ai_gradings_left: 59,
+            })
+        }
+
+        async fn plant_pattern(
+            &self,
+            req: PlantPatternRequest,
+        ) -> Result<PatternProgressDto, error::ApiError> {
+            let mut map = self.pattern_progress.lock().await;
+            if let Some(existing) = map.get(&req.pattern_code) {
+                return Ok(existing.clone());
+            }
+            let now = Utc::now();
+            let dto = PatternProgressDto {
+                pattern_code: req.pattern_code.clone(),
+                level: 1,
+                due_at: now + chrono::Duration::days(1),
+                reps: 0,
+                lapses: 0,
+                planted_at: now,
+                last_reviewed_at: None,
+                last_result_id: req.result_id,
+            };
+            map.insert(req.pattern_code, dto.clone());
+            *self.pattern_planted_count.lock().await += 1;
+            Ok(dto)
+        }
+
+        async fn submit_pattern_result(
+            &self,
+            req: PatternResultRequest,
+        ) -> Result<PatternProgressDto, error::ApiError> {
+            if req.first_try_correct && !req.resolves_mistake_ids.is_empty() {
+                let mut ms = self.mistakes.lock().await;
+                for m in ms.iter_mut() {
+                    if m.pattern_code == req.pattern_code
+                        && req.resolves_mistake_ids.contains(&m.id)
+                        && m.resolved_at.is_none()
+                    {
+                        m.resolved_at = Some(Utc::now());
+                    }
+                }
+            }
+            let mut map = self.pattern_progress.lock().await;
+            let Some(existing) = map.get_mut(&req.pattern_code) else {
+                return Err(error::ApiError::NotFound("pattern progress not found".to_string()));
+            };
+            if req.resolve_only || existing.last_result_id == req.result_id {
+                return Ok(existing.clone());
+            }
+            if req.first_try_correct {
+                existing.level = (existing.level + 1).min(6);
+                existing.reps += 1;
+            } else {
+                existing.level = existing.level.saturating_sub(2).max(1);
+                existing.lapses += 1;
+            }
+            existing.last_result_id = req.result_id;
+            existing.last_reviewed_at = Some(Utc::now());
+            *self.pattern_reviewed_count.lock().await += 1;
+            Ok(existing.clone())
+        }
+
+        async fn create_mistake(
+            &self,
+            req: CreateMistakeRequest,
+        ) -> Result<MistakeDto, error::ApiError> {
+            let mut ms = self.mistakes.lock().await;
+            let dto = MistakeDto {
+                id: format!("m-{}", ms.len() + 1),
+                pattern_code: req.pattern_code,
+                intent: "state_need".to_string(),
+                word_id: req.word_id,
+                exercise_kind: req.exercise_kind,
+                user_text: req.user_text,
+                corrected: String::new(),
+                explain_vi: String::new(),
+                error_tags: vec![],
+                self_graded: req.self_graded,
+                created_at: Utc::now(),
+                resolved_at: None,
+            };
+            ms.push(dto.clone());
+            Ok(dto)
+        }
+
+        async fn list_mistakes(
+            &self,
+            q: ListMistakesQuery,
+        ) -> Result<ListMistakesResponse, error::ApiError> {
+            let resolved = q.resolved.unwrap_or(false);
+            let limit = q.limit.unwrap_or(50) as usize;
+            let items = self
+                .mistakes
+                .lock()
+                .await
+                .iter()
+                .filter(|m| m.resolved_at.is_some() == resolved)
+                .filter(|m| {
+                    q.pattern_code
+                        .as_deref()
+                        .map_or(true, |code| m.pattern_code == code)
+                })
+                .take(limit)
+                .cloned()
+                .collect();
+            Ok(ListMistakesResponse { items })
         }
 
         async fn get_settings(&self) -> Result<SettingsPayload, error::ApiError> {
@@ -1079,5 +1318,158 @@ mod tests {
             .unwrap();
         let rkjson: serde_json::Value = serde_json::from_slice(&rkbytes).unwrap();
         assert_eq!(rkjson["status"], "known");
+    }
+
+    #[tokio::test]
+    async fn sprint3_patterns_intents_mistakes_idempotency_settings_and_streak_work() {
+        let mock = Arc::new(MockAppService::new());
+        let auth = BasicAuthConfig {
+            user: "me".to_string(),
+            password: "secret".to_string(),
+        };
+        let llm = Arc::new(LlmRouter::new(vec![Arc::new(DummyLlm)]).unwrap());
+        let svc: Arc<dyn AppService> = mock.clone();
+        let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+        let app = build_router(auth, llm, svc, web_dir);
+
+        // GET /api/intents returns 7 intents with nested patterns & available_words
+        let intents_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/intents")
+                    .header(header::AUTHORIZATION, auth_header())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(intents_resp.status(), StatusCode::OK);
+        let ibytes = axum::body::to_bytes(intents_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let ijson: serde_json::Value = serde_json::from_slice(&ibytes).unwrap();
+        assert_eq!(ijson["intents"].as_array().unwrap().len(), 7);
+        assert_eq!(ijson["intents"][0]["code"], "state_need");
+        assert_eq!(ijson["intents"][0]["patterns"][0]["available_words"], 3);
+
+        // POST /api/patterns/plant twice -> pattern_planted increments only once
+        for _ in 0..2 {
+            let plant_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/patterns/plant")
+                        .header(header::AUTHORIZATION, auth_header())
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            r#"{"pattern_code":"1@1","result_id":"pp-1","mistakes":0}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(plant_resp.status(), StatusCode::OK);
+        }
+        assert_eq!(*mock.pattern_planted_count.lock().await, 1);
+
+        // Day with only pattern_planted still maintains streak = 1
+        let stats_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/stats/today")
+                    .header(header::AUTHORIZATION, auth_header())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let sbytes = axum::body::to_bytes(stats_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let sjson: serde_json::Value = serde_json::from_slice(&sbytes).unwrap();
+        assert_eq!(sjson["pattern_planted"], 1);
+        assert_eq!(sjson["streak"], 1);
+
+        // Create two mistakes: m-1 for 1@1 and m-2 for 2@1
+        for (code, txt) in [("1@1", "I needing water"), ("2@1", "I like coffee")] {
+            let mresp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/mistakes")
+                        .header(header::AUTHORIZATION, auth_header())
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(format!(
+                            r#"{{"pattern_code":"{code}","exercise_kind":"compose","user_text":"{txt}","self_graded":true}}"#
+                        )))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(mresp.status(), StatusCode::CREATED);
+        }
+
+        // POST /api/patterns/result twice with same result_id -> reps increments once;
+        // resolves m-1 (1@1) but NOT m-2 (2@1)
+        for _ in 0..2 {
+            let rresp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/patterns/result")
+                        .header(header::AUTHORIZATION, auth_header())
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            r#"{"pattern_code":"1@1","result_id":"pr-1","first_try_correct":true,"resolves_mistake_ids":["m-1","m-2"]}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(rresp.status(), StatusCode::OK);
+        }
+        assert_eq!(*mock.pattern_reviewed_count.lock().await, 1);
+        assert_eq!(mock.pattern_progress.lock().await["1@1"].reps, 1);
+
+        // GET /api/mistakes?resolved=false returns only m-2
+        let mlist = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/mistakes?resolved=false")
+                    .header(header::AUTHORIZATION, auth_header())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let mbytes = axum::body::to_bytes(mlist.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let mjson: serde_json::Value = serde_json::from_slice(&mbytes).unwrap();
+        assert_eq!(mjson["items"].as_array().unwrap().len(), 1);
+        assert_eq!(mjson["items"][0]["id"], "m-2");
+
+        // PUT /api/settings out-of-range Sprint 3 fields -> 400
+        let bad_s3 = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/api/settings")
+                    .header(header::AUTHORIZATION, auth_header())
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"daily_new_words":10,"target_cefr":"A2","track":"general","focus_topics":[],"new_patterns_per_day":5}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_s3.status(), StatusCode::BAD_REQUEST);
     }
 }
