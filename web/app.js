@@ -95,6 +95,7 @@ function renderNav(activePage) {
   if (!header) return;
   const links = [
     { href: "/", id: "today", label: "Hôm nay" },
+    { href: "/intents.html", id: "intents", label: "Ý định" },
     { href: "/words.html", id: "words", label: "Kho từ" },
     { href: "/generate.html", id: "generate", label: "Sinh từ" },
     { href: "/settings.html", id: "settings", label: "Lộ trình" },
@@ -145,7 +146,7 @@ async function initTodayPage() {
   async function load() {
     showBanner(banner, "info", "Đang tải dữ liệu hôm nay...");
     try {
-      const [taxonomy, data, stats] = await Promise.all([
+      const [taxonomy, data, stats, intentsResp, mistakesResp] = await Promise.all([
         getTaxonomy(),
         apiFetch("/api/today/words", {
           onSlow: () =>
@@ -156,6 +157,8 @@ async function initTodayPage() {
             ),
         }),
         apiFetch("/api/stats/today"),
+        apiFetch("/api/intents").catch(() => ({ intents: [] })),
+        apiFetch("/api/mistakes?resolved=false").catch(() => ({ items: [] })),
       ]);
       showBanner(banner, null, "");
 
@@ -204,6 +207,39 @@ async function initTodayPage() {
         } else {
           ctaReview.hidden = true;
         }
+      }
+
+      // Render F2 "Luyện mẫu câu" home card
+      const patternCard = document.getElementById("pattern-home-card");
+      if (patternCard) {
+        const minWords = s.min_words_per_new_pattern ?? 3;
+        const maxNewPerDay = s.new_patterns_per_day ?? 1;
+        const plantedPatternsToday = stats.pattern_planted || 0;
+        const allPatterns = (intentsResp.intents || []).flatMap((i) => i.patterns || []);
+        const hasNewAvailable =
+          plantedPatternsToday < maxNewPerDay &&
+          allPatterns.some((p) => !p.progress && (p.available_words || 0) >= minWords);
+        const patternsDue = stats.patterns_due || 0;
+        const unresolvedMistakes = (mistakesResp.items || []).length;
+
+        patternCard.hidden = false;
+        patternCard.innerHTML = `
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+            <div>
+              <div class="eyebrow">Feature 2 · Mẫu câu theo ý định</div>
+              <h2 style="margin:2px 0 6px;font-size:1.15rem">Luyện mẫu câu</h2>
+              <div class="stats-strip" style="margin-bottom:0">
+                <span class="stat-pill">Đến hạn: <strong>${patternsDue}</strong></span>
+                <span class="stat-pill">Mẫu mới: <strong>${hasNewAvailable ? "Có sẵn" : "Chưa có"}</strong></span>
+                <span class="stat-pill">Lỗi cần sửa: <strong>${unresolvedMistakes}</strong></span>
+              </div>
+            </div>
+            <div class="word-row-actions">
+              <a class="btn btn-primary" href="/patterns.html">💬 Bắt đầu luyện</a>
+              <a class="btn btn-secondary" href="/intents.html">Thư viện ý định</a>
+            </div>
+          </div>
+        `;
       }
 
       // Collapsible list of today's words (collapsed by default)
@@ -707,6 +743,10 @@ async function initSettingsPage() {
   const sAudioSource = document.getElementById("s-audio-source");
   const sReviewCap = document.getElementById("s-review-cap");
   const sChunk = document.getElementById("s-chunk");
+  const sNewPatterns = document.getElementById("s-new-patterns");
+  const sPatternSession = document.getElementById("s-pattern-session");
+  const sAiCap = document.getElementById("s-ai-cap");
+  const sMinWords = document.getElementById("s-min-words");
   const topicsWrap = document.getElementById("s-topics");
 
   async function load() {
@@ -726,6 +766,10 @@ async function initSettingsPage() {
       if (sAudioSource) sAudioSource.value = settings.audio_source || "memrise";
       if (sReviewCap) sReviewCap.value = settings.daily_review_cap || 50;
       if (sChunk) sChunk.value = settings.session_chunk || 5;
+      if (sNewPatterns) sNewPatterns.value = settings.new_patterns_per_day ?? 1;
+      if (sPatternSession) sPatternSession.value = settings.pattern_session_size ?? 10;
+      if (sAiCap) sAiCap.value = settings.ai_grading_daily_cap ?? 60;
+      if (sMinWords) sMinWords.value = settings.min_words_per_new_pattern ?? 3;
 
       sCefr.innerHTML = (taxonomy.cefr || [])
         .map(
@@ -777,6 +821,10 @@ async function initSettingsPage() {
           audio_source: sAudioSource ? sAudioSource.value : "memrise",
           daily_review_cap: sReviewCap ? Number(sReviewCap.value) || 50 : 50,
           session_chunk: sChunk ? Number(sChunk.value) || 5 : 5,
+          new_patterns_per_day: sNewPatterns ? Number(sNewPatterns.value) : 1,
+          pattern_session_size: sPatternSession ? Number(sPatternSession.value) || 10 : 10,
+          ai_grading_daily_cap: sAiCap ? Number(sAiCap.value) : 60,
+          min_words_per_new_pattern: sMinWords ? Number(sMinWords.value) || 3 : 3,
         },
       });
       showBanner(

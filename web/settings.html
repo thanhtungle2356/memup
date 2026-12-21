@@ -54,6 +54,25 @@
           </div>
         </div>
 
+        <div class="form-grid" style="margin-bottom:18px">
+          <div class="field">
+            <label for="s-new-patterns">Số mẫu câu mới mỗi ngày (0–3)</label>
+            <input id="s-new-patterns" type="number" min="0" max="3" value="1" required />
+          </div>
+          <div class="field">
+            <label for="s-pattern-session">Số bài mỗi phiên mẫu câu (5–20)</label>
+            <input id="s-pattern-session" type="number" min="5" max="20" value="10" required />
+          </div>
+          <div class="field">
+            <label for="s-ai-cap">Trần chấm AI mỗi ngày (0–300)</label>
+            <input id="s-ai-cap" type="number" min="0" max="300" value="60" required />
+          </div>
+          <div class="field">
+            <label for="s-min-words">Số từ tối thiểu để mở mẫu mới (1–10)</label>
+            <input id="s-min-words" type="number" min="1" max="10" value="3" required />
+          </div>
+        </div>
+
         <div class="field" style="margin-bottom:18px">
           <label>Chủ đề ưu tiên (bỏ trống để xoay vòng mọi chủ đề)</label>
           <div id="s-topics" class="topic-grid"></div>

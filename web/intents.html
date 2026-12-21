@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Thư viện ý định — memup</title>
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+  <header class="topbar" id="app-nav"></header>
+  <main class="container">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:14px">
+      <h1 style="margin:0;font-size:1.4rem">Thư viện ý định &amp; mẫu câu</h1>
+      <a class="btn btn-primary" href="/patterns.html">💬 Luyện mẫu câu</a>
+    </div>
+
+    <div id="status-area"></div>
+
+    <section id="intents-list" aria-live="polite"></section>
+
+    <section id="mistakes-section" style="margin-top:24px">
+      <h2 class="section-title">Lỗi cần làm lại (<span id="mistakes-count">0</span>)</h2>
+      <div id="mistakes-list"></div>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+  <script type="module">
+    import { initAudio, speakSentence, markUserGesture } from "/audio.js";
+
+    renderNav("intents");
+    const banner = document.getElementById("status-area");
+    const intentsEl = document.getElementById("intents-list");
+    const mistakesEl = document.getElementById("mistakes-list");
+    const mistakesCountEl = document.getElementById("mistakes-count");
+
+    function formatDue(iso) {
+      if (!iso) return "";
+      const d = new Date(iso);
+      const now = new Date();
+      if (d <= now) return "Đến hạn ôn";
+      return `Ôn lại: ${d.toLocaleDateString("vi-VN")}`;
+    }
+
+    async function load() {
+      showBanner(banner, "info", "Đang tải thư viện ý định...");
+      try {
+        const [settings, intentsResp, mistakesResp] = await Promise.all([
+          apiFetch("/api/settings").catch(() => null),
+          apiFetch("/api/intents"),
+          apiFetch("/api/mistakes?resolved=false"),
+        ]);
+        showBanner(banner, null, "");
+
+        if (settings) {
+          initAudio({ accent: settings.accent, source: settings.audio_source });
+        }
+
+        const intents = intentsResp.intents || [];
+        intentsEl.innerHTML = intents
+          .map((intent) => {
+            const patsHtml = (intent.patterns || [])
+              .map((p) => {
+                const prog = p.progress;
+                const statusBadge = prog
+                  ? `<span class="badge badge-cefr">Cấp ${prog.level}</span>
+                     <span class="muted" style="font-size:0.82rem">${escapeHtml(formatDue(prog.due_at))}</span>`
+                  : `<span class="badge">Chưa mở</span>`;
+                const regBadge =
+                  p.register === "polite"
+                    ? '<span class="badge badge-gold">Lịch sự</span>'
+                    : "";
+                const examplesHtml = (p.examples || [])
+                  .map(
+                    (ex) => `
+                    <div class="example-row">
+                      <div>
+                        <div class="example-en">${escapeHtml(ex.en)}</div>
+                        <div class="example-vi muted">${escapeHtml(ex.vi)}</div>
+                      </div>
+                      <button type="button" class="btn btn-secondary btn-sm speak-btn" data-text="${escapeHtml(ex.en)}">🔊</button>
+                    </div>`
+                  )
+                  .join("");
+
+                return `
+                  <details class="word-row" style="display:block;padding:12px 0">
+                    <summary style="cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+                      <div>
+                        <span class="badge">${escapeHtml(p.code)}</span>
+                        ${regBadge}
+                        <strong style="margin-left:4px">${escapeHtml(p.structure)}</strong>
+                        <span class="muted"> — ${escapeHtml(p.name_vi)}</span>
+                      </div>
+                      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                        ${statusBadge}
+                        <span class="chip">${p.available_words} từ phù hợp</span>
+                      </div>
+                    </summary>
+                    <div style="margin-top:10px;padding-left:6px">
+                      ${p.note_vi ? `<p class="pattern-note" style="margin-bottom:8px">${escapeHtml(p.note_vi)}</p>` : ""}
+                      ${examplesHtml}
+                    </div>
+                  </details>
+                `;
+              })
+              .join("");
+
+            return `
+              <article class="card" style="margin-bottom:14px">
+                <div class="eyebrow">Ý định #${intent.order}</div>
+                <h2 style="margin:2px 0 4px;font-size:1.15rem">${escapeHtml(intent.name_vi)}</h2>
+                <p class="muted" style="margin:0 0 10px">${escapeHtml(intent.goal_vi)}</p>
+                <div>${patsHtml}</div>
+              </article>
+            `;
+          })
+          .join("");
+
+        intentsEl.querySelectorAll(".speak-btn").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            markUserGesture();
+            speakSentence(btn.dataset.text);
+          });
+        });
+
+        const mistakes = mistakesResp.items || [];
+        mistakesCountEl.textContent = String(mistakes.length);
+        if (mistakes.length === 0) {
+          mistakesEl.innerHTML =
+            '<div class="card"><p class="muted" style="margin:0">Tuyệt vời! Bạn không có lỗi nào chưa giải quyết.</p></div>';
+        } else {
+          mistakesEl.innerHTML = mistakes
+            .map(
+              (m) => `
+              <article class="card" style="margin-bottom:10px">
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">
+                  <span class="badge">${escapeHtml(m.pattern_code)}</span>
+                  <span class="badge">${escapeHtml(m.exercise_kind)}</span>
+                  ${(m.error_tags || [])
+                    .map((t) => `<span class="badge badge-coral">${escapeHtml(t)}</span>`)
+                    .join("")}
+                </div>
+                <p style="margin:4px 0"><span class="muted">Bạn viết:</span> ${escapeHtml(m.user_text)}</p>
+                ${
+                  m.corrected
+                    ? `<p style="margin:4px 0"><span class="muted">Câu chuẩn:</span> <strong>${escapeHtml(m.corrected)}</strong></p>`
+                    : ""
+                }
+                ${
+                  m.explain_vi
+                    ? `<p class="muted" style="margin:4px 0 0">${escapeHtml(m.explain_vi)}</p>`
+                    : ""
+                }
+              </article>
+            `
+            )
+            .join("");
+        }
+      } catch (err) {
+        showBanner(banner, "error", `Không tải được thư viện ý định: ${err.message}`, load);
+      }
+    }
+
+    load();
+  </script>
+</body>
+</html>
