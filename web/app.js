@@ -860,5 +860,154 @@ async function initSettingsPage() {
     }
   });
 
-  await load();
+  const sessionsEmailEl = document.getElementById("sessions-email");
+  const sessionsStatusEl = document.getElementById("sessions-status");
+  const sessionsListEl = document.getElementById("sessions-list");
+  const revokeOthersBtn = document.getElementById("revoke-others-btn");
+
+  function summarizeUserAgent(ua) {
+    const s = String(ua || "").trim();
+    if (!s) return "Trình duyệt không rõ";
+    let browser = "Trình duyệt";
+    if (/Edg\//i.test(s)) browser = "Edge";
+    else if (/Chrome\//i.test(s) && !/Chromium/i.test(s)) browser = "Chrome";
+    else if (/Firefox\//i.test(s)) browser = "Firefox";
+    else if (/Safari\//i.test(s)) browser = "Safari";
+
+    let os = "";
+    if (/iPhone/i.test(s)) os = "iPhone";
+    else if (/iPad/i.test(s)) os = "iPad";
+    else if (/Android/i.test(s)) os = "Android";
+    else if (/Mac OS X|Macintosh/i.test(s)) os = "macOS";
+    else if (/Windows/i.test(s)) os = "Windows";
+    else if (/Linux/i.test(s)) os = "Linux";
+
+    return os ? `${browser} trên ${os}` : browser;
+  }
+
+  function formatSessionTime(iso) {
+    if (!iso) return "—";
+    try {
+      return new Date(iso).toLocaleString("vi-VN", {
+        timeZone: "Asia/Ho_Chi_Minh",
+      });
+    } catch {
+      return String(iso);
+    }
+  }
+
+  async function loadSessions() {
+    if (!sessionsListEl) return;
+    try {
+      const [me, data] = await Promise.all([
+        apiFetch("/api/me"),
+        apiFetch("/api/sessions"),
+      ]);
+      if (sessionsEmailEl) {
+        sessionsEmailEl.textContent = me.name
+          ? `Tài khoản hiện tại: ${me.name} (${me.email})`
+          : `Tài khoản hiện tại: ${me.email}`;
+      }
+      const items = data.items || [];
+      const hasOthers = items.some((it) => !it.is_current);
+      if (revokeOthersBtn) revokeOthersBtn.disabled = !hasOthers;
+
+      if (items.length === 0) {
+        sessionsListEl.innerHTML = `<div class="muted">Không có phiên nào đang hoạt động.</div>`;
+        return;
+      }
+
+      sessionsListEl.innerHTML = items
+        .map((s) => {
+          const device = summarizeUserAgent(s.user_agent);
+          const currentBadge = s.is_current
+            ? `<span class="badge badge-cefr">Thiết bị này</span>`
+            : "";
+          return `
+            <div class="word-row" data-session-id="${escapeHtml(s.id)}">
+              <div>
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                  <strong>${escapeHtml(device)}</strong>
+                  ${currentBadge}
+                </div>
+                <div class="muted" style="font-size:0.86rem;margin-top:4px">
+                  ${escapeHtml(s.email)} · IP: ${escapeHtml(s.ip || "—")} · Hoạt động gần nhất: ${escapeHtml(formatSessionTime(s.last_seen_at))}
+                </div>
+              </div>
+              <div class="word-row-actions">
+                <button type="button" class="btn btn-secondary btn-sm revoke-session-btn" data-id="${escapeHtml(s.id)}" data-current="${s.is_current ? "1" : "0"}">
+                  Thu hồi
+                </button>
+              </div>
+            </div>
+          `;
+        })
+        .join("");
+
+      sessionsListEl.querySelectorAll(".revoke-session-btn").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const id = btn.getAttribute("data-id");
+          const isCurrent = btn.getAttribute("data-current") === "1";
+          btn.disabled = true;
+          showBanner(sessionsStatusEl, "info", "Đang thu hồi phiên...");
+          try {
+            const res = await apiFetch(
+              `/api/sessions/${encodeURIComponent(id)}`,
+              { method: "DELETE" }
+            );
+            if (isCurrent || (res && res.was_current)) {
+              window.location.href = "/login.html";
+              return;
+            }
+            showBanner(sessionsStatusEl, "info", "Đã thu hồi phiên đăng nhập.");
+            await loadSessions();
+          } catch (err) {
+            showBanner(
+              sessionsStatusEl,
+              "error",
+              `Không thu hồi được phiên: ${err.message}`
+            );
+            btn.disabled = false;
+          }
+        });
+      });
+    } catch (err) {
+      showBanner(
+        sessionsStatusEl,
+        "error",
+        `Không tải được danh sách phiên: ${err.message}`,
+        loadSessions
+      );
+    }
+  }
+
+  if (revokeOthersBtn) {
+    revokeOthersBtn.addEventListener("click", async () => {
+      revokeOthersBtn.disabled = true;
+      showBanner(sessionsStatusEl, "info", "Đang đăng xuất các thiết bị khác...");
+      try {
+        const res = await apiFetch("/api/sessions/revoke-others", {
+          method: "POST",
+        });
+        const count = (res && res.revoked) || 0;
+        showBanner(
+          sessionsStatusEl,
+          "info",
+          count > 0
+            ? `Đã đăng xuất ${count} thiết bị khác.`
+            : "Không có thiết bị nào khác đang đăng nhập."
+        );
+        await loadSessions();
+      } catch (err) {
+        showBanner(
+          sessionsStatusEl,
+          "error",
+          `Không đăng xuất được các thiết bị khác: ${err.message}`
+        );
+        revokeOthersBtn.disabled = false;
+      }
+    });
+  }
+
+  await Promise.all([load(), loadSessions()]);
 }

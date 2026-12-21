@@ -81,6 +81,20 @@
         <button id="save-settings-btn" type="submit" class="btn btn-primary">Lưu lộ trình</button>
       </form>
     </section>
+
+    <section class="card" style="margin-top:18px" aria-labelledby="sessions-heading">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px">
+        <div>
+          <h2 id="sessions-heading" style="margin:0 0 4px;font-size:1.15rem">Phiên đang đăng nhập</h2>
+          <div id="sessions-email" class="muted" style="font-size:0.9rem">Đang tải tài khoản...</div>
+        </div>
+        <button id="revoke-others-btn" type="button" class="btn btn-secondary btn-sm" disabled>
+          Đăng xuất các thiết bị khác
+        </button>
+      </div>
+      <div id="sessions-status"></div>
+      <div id="sessions-list"></div>
+    </section>
   </main>
   <script src="/app.js"></script>
   <script>initSettingsPage();</script>
