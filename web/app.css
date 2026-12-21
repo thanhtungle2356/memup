@@ -120,6 +120,74 @@ a {
   color: var(--text);
 }
 
+.nav-logout {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: transparent;
+  padding: 7px 13px;
+  border-radius: var(--radius-pill);
+  font: inherit;
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.nav-logout:hover {
+  background: var(--coral-soft);
+  color: var(--coral-ink);
+  border-color: var(--coral);
+}
+
+.login-wrap {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 16px;
+}
+
+.login-card {
+  width: 100%;
+  max-width: 420px;
+  padding: 28px 24px;
+  text-align: center;
+}
+
+.login-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 800;
+  font-size: 1rem;
+  margin-bottom: 12px;
+}
+
+.login-title {
+  margin: 0 0 8px;
+  font-size: 1.4rem;
+}
+
+.login-sub {
+  margin: 0 0 20px;
+  font-size: 0.94rem;
+}
+
+.btn-google {
+  width: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 12px 18px;
+  font-size: 1rem;
+}
+
+.google-icon {
+  flex-shrink: 0;
+}
+
 .nav a.active {
   background: var(--primary);
   color: var(--primary-ink);

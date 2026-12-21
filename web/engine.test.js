@@ -478,3 +478,24 @@ test("Outbox delivers pattern_plant, pattern_result, and mistake events without 
   );
   assert.deepEqual(delivered[1].body.resolves_mistake_ids, ["m1"]);
 });
+
+test("Outbox.flush sends X-Requested-With: memup header and keeps events on 401", async () => {
+  const storage = makeMemoryStorage();
+  const box = new Outbox("csrf_401_outbox", storage);
+  box.enqueue({ type: "plant", word_id: "w1", result_id: "r-401", mistakes: 0 });
+
+  const seenHeaders = [];
+  const res = await box.flush(
+    async (_url, init) => {
+      seenHeaders.push(init.headers);
+      return { ok: false, status: 401 };
+    },
+    { maxRetries: 1, baseDelayMs: 1, sleep: async () => {} }
+  );
+
+  assert.equal(res.sent, 0);
+  assert.equal(res.remaining, 1);
+  assert.equal(box.pendingCount(), 1);
+  assert.ok(seenHeaders.length >= 1);
+  assert.equal(seenHeaders[0]["X-Requested-With"], "memup");
+});

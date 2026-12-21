@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Đăng nhập · memup</title>
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+  <main class="login-wrap">
+    <section class="card login-card" aria-labelledby="login-title">
+      <div class="login-brand">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span>memup · English Daily</span>
+      </div>
+      <h1 id="login-title" class="login-title">Đăng nhập để tiếp tục học</h1>
+      <p class="muted login-sub">
+        Sử dụng tài khoản Google đã được cấp quyền để truy cập kho từ và tiến độ học của bạn.
+      </p>
+
+      <div id="login-error" aria-live="polite"></div>
+
+      <a class="btn btn-primary btn-google" href="/auth/google">
+        <svg class="google-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+          <path fill="currentColor" d="M21.35 11.1h-9.18v2.92h5.27c-.23 1.48-1.74 4.34-5.27 4.34-3.17 0-5.76-2.62-5.76-5.86s2.59-5.86 5.76-5.86c1.81 0 3.02.77 3.71 1.43l2.53-2.44C16.78 4.1 14.69 3.2 12.17 3.2 7.21 3.2 3.2 7.21 3.2 12.5s4.01 9.3 8.97 9.3c5.18 0 8.61-3.64 8.61-8.77 0-.59-.06-1.04-.14-1.93z"/>
+        </svg>
+        <span>Đăng nhập bằng Google</span>
+      </a>
+    </section>
+  </main>
+
+  <script>
+    (function () {
+      const params = new URLSearchParams(window.location.search);
+      const err = params.get("error");
+      if (!err) return;
+
+      const messages = {
+        forbidden: "Tài khoản Google này không nằm trong danh sách được phép truy cập.",
+        invalid_state: "Phiên đăng nhập không hợp lệ hoặc đã hết hạn. Vui lòng thử lại.",
+        oauth_failed: "Không thể hoàn tất đăng nhập với Google. Vui lòng thử lại.",
+        expired: "Phiên đăng nhập đã hết hạn hoặc đã bị thu hồi. Vui lòng đăng nhập lại."
+      };
+      const text = messages[err] || "Đăng nhập không thành công. Vui lòng thử lại.";
+      const box = document.getElementById("login-error");
+      if (!box) return;
+      const div = document.createElement("div");
+      div.className = "status-banner status-error";
+      div.textContent = text;
+      box.appendChild(div);
+    })();
+  </script>
+</body>
+</html>

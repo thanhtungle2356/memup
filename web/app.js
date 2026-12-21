@@ -8,18 +8,26 @@ async function apiFetch(path, options = {}) {
     : null;
 
   try {
+    const method = (options.method || "GET").toUpperCase();
+    const isWrite = ["POST", "PUT", "PATCH", "DELETE"].includes(method);
     const headers = Object.assign(
       { Accept: "application/json" },
+      isWrite ? { "X-Requested-With": "memup" } : {},
       options.body ? { "Content-Type": "application/json" } : {},
       options.headers || {}
     );
 
     const resp = await fetch(path, {
-      method: options.method || "GET",
+      method,
       headers,
       body: options.body ? JSON.stringify(options.body) : undefined,
       credentials: "same-origin",
     });
+
+    if (resp.status === 401) {
+      window.location.href = "/login.html?error=expired";
+      throw new Error("Phiên đăng nhập đã hết hạn.");
+    }
 
     let data = null;
     const ct = resp.headers.get("content-type") || "";
@@ -115,9 +123,22 @@ function renderNav(activePage) {
               }">${l.label}</a>`
           )
           .join("")}
+        <button type="button" id="nav-logout-btn" class="nav-logout">Đăng xuất</button>
       </nav>
     </div>
   `;
+  const logoutBtn = header.querySelector("#nav-logout-btn");
+  if (logoutBtn) {
+    logoutBtn.addEventListener("click", async () => {
+      logoutBtn.disabled = true;
+      try {
+        await apiFetch("/auth/logout", { method: "POST" });
+      } catch {
+        // Redirect to login even if already expired.
+      }
+      window.location.href = "/login.html";
+    });
+  }
 }
 
 /* ==================== Page: Today (index.html) ==================== */

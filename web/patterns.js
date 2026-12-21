@@ -715,12 +715,18 @@ async function handleAiGrade(userText) {
       headers: {
         "Content-Type": "application/json",
         Accept: "application/json",
+        "X-Requested-With": "memup",
       },
       credentials: "same-origin",
       body: JSON.stringify(payload),
       signal: controller.signal,
     });
     clearTimeout(timer);
+
+    if (resp.status === 401) {
+      window.location.href = "/login.html?error=expired";
+      return;
+    }
 
     if (!resp.ok) {
       throw new Error(`HTTP ${resp.status}`);
