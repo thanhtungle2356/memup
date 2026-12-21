@@ -2,12 +2,17 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   normalizeAnswer,
+  normalizeSentence,
   isAlmost,
   reviewKindForLevel,
   createLearnSession,
   createReviewSession,
   nextExercise,
   submitAnswer,
+  createPatternSession,
+  nextPatternExercise,
+  submitPatternAnswer,
+  isPatternSessionDone,
   Outbox,
 } from "./engine.js";
 
@@ -256,4 +261,220 @@ test("Outbox persists failed events across reloads, dedupes by result_id, and fl
   assert.equal(calls[0].body.result_id, "r1");
   assert.equal(calls[1].url, "/api/review/result");
   assert.equal(calls[1].body.result_id, "r2");
+});
+
+/* ===========================
+ * Sprint 3: Pattern Engine & Outbox Tests (T3.8)
+ * =========================== */
+
+test("normalizeSentence and reorder accept normalized sentence and reject mismatch", () => {
+  assert.equal(
+    normalizeSentence("  I’d  like a coffee! "),
+    "i'd like a coffee"
+  );
+
+  const items = [
+    {
+      id: "ex-1",
+      kind: "reorder",
+      slot_kind: "due",
+      pattern_code: "2@1",
+      intent: "state_need",
+      word_id: "w1",
+      reorder: {
+        vi: "Tôi muốn một ly cà phê.",
+        tokens: ["coffee", "a", "like", "I'd"],
+        answer: "I'd like a coffee.",
+      },
+    },
+  ];
+  const session = createPatternSession(items, { uuid: () => "u-1" });
+  nextPatternExercise(session);
+
+  // Wrong order -> requeued
+  const bad = submitPatternAnswer(session, ["coffee", "I'd", "like", "a"]);
+  assert.equal(bad.status, "wrong");
+  assert.equal(bad.requeued, true);
+
+  // Correct after normalization (curly apostrophe, lowercase, no period)
+  nextPatternExercise(session);
+  const ok = submitPatternAnswer(session, "i’d like a coffee");
+  assert.equal(ok.status, "correct");
+  assert.equal(ok.done, true);
+  assert.equal(ok.events.length, 1);
+  assert.equal(ok.events[0].type, "pattern_result");
+  assert.equal(ok.events[0].first_try_correct, false);
+});
+
+test("new pattern emits pattern_plant after 3 correct exercises and requeues wrong code-graded after 3 items", () => {
+  const items = [
+    {
+      id: "n1",
+      kind: "pick_intent",
+      slot_kind: "new",
+      pattern_code: "1@1",
+      pick_intent: { context_vi: "ctx", options: [{ id: "a", en: "I need water." }], answer_id: "a" },
+    },
+    {
+      id: "n2",
+      kind: "fill_blank",
+      slot_kind: "new",
+      pattern_code: "1@1",
+      fill_blank: { en_with_blank: "I need ___.", vi: "Tôi cần cà phê.", answer: "coffee" },
+    },
+    {
+      id: "n3",
+      kind: "reorder",
+      slot_kind: "new",
+      pattern_code: "1@1",
+      reorder: { vi: "Tôi cần điện thoại.", tokens: ["phone", "a", "need", "I"], answer: "I need a phone." },
+    },
+    {
+      id: "d1",
+      kind: "pick_intent",
+      slot_kind: "due",
+      pattern_code: "2@1",
+      pick_intent: { context_vi: "ctx2", options: [{ id: "b", en: "I'd like tea." }], answer_id: "b" },
+    },
+    {
+      id: "d2",
+      kind: "pick_intent",
+      slot_kind: "due",
+      pattern_code: "2@1",
+      pick_intent: { context_vi: "ctx3", options: [{ id: "c", en: "I'd like soup." }], answer_id: "c" },
+    },
+  ];
+
+  let seq = 0;
+  const session = createPatternSession(items, { uuid: () => `id-${++seq}` });
+
+  // Answer n1 wrong -> should be reinserted after 3 items (n2, n3, d1, then n1, d2)
+  assert.equal(nextPatternExercise(session).id, "n1");
+  const r1 = submitPatternAnswer(session, "b");
+  assert.equal(r1.status, "wrong");
+  assert.equal(r1.requeued, true);
+  assert.deepEqual(
+    session.queue.map((e) => e.item.id),
+    ["n2", "n3", "d1", "n1", "d2"]
+  );
+
+  // Answer n2 with "almost" ("cofee") -> stays on n2, then correct
+  assert.equal(nextPatternExercise(session).id, "n2");
+  const almostRes = submitPatternAnswer(session, "cofee");
+  assert.equal(almostRes.status, "almost");
+  const n2Ok = submitPatternAnswer(session, "coffee");
+  assert.equal(n2Ok.status, "correct");
+
+  // Answer n3 correct
+  assert.equal(nextPatternExercise(session).id, "n3");
+  assert.equal(submitPatternAnswer(session, "I need a phone").status, "correct");
+
+  // Answer d1 correct
+  assert.equal(nextPatternExercise(session).id, "d1");
+  const d1Res = submitPatternAnswer(session, "b");
+  assert.equal(d1Res.events.length, 0);
+
+  // Answer n1 correct -> emits pattern_plant with mistakes = 1
+  assert.equal(nextPatternExercise(session).id, "n1");
+  const n1Ok = submitPatternAnswer(session, "a");
+  assert.equal(n1Ok.events.length, 1);
+  assert.equal(n1Ok.events[0].type, "pattern_plant");
+  assert.equal(n1Ok.events[0].pattern_code, "1@1");
+  assert.equal(n1Ok.events[0].mistakes, 1);
+
+  // Answer d2 correct -> emits pattern_result with first_try_correct = true
+  assert.equal(nextPatternExercise(session).id, "d2");
+  const d2Res = submitPatternAnswer(session, "c");
+  assert.equal(d2Res.events.length, 1);
+  assert.equal(d2Res.events[0].type, "pattern_result");
+  assert.equal(d2Res.events[0].pattern_code, "2@1");
+  assert.equal(d2Res.events[0].first_try_correct, true);
+  assert.equal(isPatternSessionDone(session), true);
+});
+
+test("AI-graded wrong answer is NOT requeued and self-graded wrong emits mistake event", () => {
+  const items = [
+    {
+      id: "a1",
+      kind: "compose",
+      slot_kind: "due",
+      pattern_code: "12@1",
+      word_id: "w9",
+    },
+    {
+      id: "a2",
+      kind: "translate",
+      slot_kind: "due",
+      pattern_code: "12@1",
+      word_id: "w10",
+    },
+  ];
+  let seq = 0;
+  const session = createPatternSession(items, { uuid: () => `ev-${++seq}` });
+
+  assert.equal(nextPatternExercise(session).id, "a1");
+  const r1 = submitPatternAnswer(session, {
+    correct: false,
+    selfGraded: true,
+    userText: "I didn't went there",
+  });
+  assert.equal(r1.status, "wrong");
+  assert.equal(r1.requeued, false);
+  assert.equal(r1.events.length, 1);
+  assert.equal(r1.events[0].type, "mistake");
+  assert.equal(r1.events[0].self_graded, true);
+
+  assert.equal(nextPatternExercise(session).id, "a2");
+  const r2 = submitPatternAnswer(session, { correct: true });
+  assert.equal(r2.done, true);
+  assert.equal(r2.events.length, 1);
+  assert.equal(r2.events[0].type, "pattern_result");
+  assert.equal(r2.events[0].first_try_correct, false);
+});
+
+test("Outbox delivers pattern_plant, pattern_result, and mistake events without duplicates after retry", async () => {
+  const storage = makeMemoryStorage();
+  const box = new Outbox("pattern_outbox", storage);
+
+  box.enqueue({ type: "pattern_plant", pattern_code: "1@1", result_id: "pp-1", mistakes: 0 });
+  box.enqueue({ type: "pattern_plant", pattern_code: "1@1", result_id: "pp-1", mistakes: 0 });
+  box.enqueue({
+    type: "pattern_result",
+    pattern_code: "2@1",
+    result_id: "pr-1",
+    first_try_correct: true,
+    resolves_mistake_ids: ["m1"],
+  });
+  box.enqueue({
+    type: "mistake",
+    pattern_code: "12@1",
+    word_id: "w1",
+    exercise_kind: "compose",
+    user_text: "I didn't brought it",
+    self_graded: true,
+    result_id: "mk-1",
+  });
+  assert.equal(box.pendingCount(), 3);
+
+  let failFirst = true;
+  const delivered = [];
+  const res = await box.flush(
+    async (url, init) => {
+      if (failFirst) {
+        failFirst = false;
+        throw new Error("render waking up");
+      }
+      delivered.push({ url, body: JSON.parse(init.body) });
+      return { ok: true, status: 200 };
+    },
+    { maxRetries: 2, baseDelayMs: 1, sleep: async () => {} }
+  );
+
+  assert.equal(res.sent, 3);
+  assert.equal(res.remaining, 0);
+  assert.deepEqual(
+    delivered.map((d) => d.url),
+    ["/api/patterns/plant", "/api/patterns/result", "/api/mistakes"]
+  );
+  assert.deepEqual(delivered[1].body.resolves_mistake_ids, ["m1"]);
 });

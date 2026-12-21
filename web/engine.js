@@ -452,20 +452,50 @@ export class Outbox {
     try {
       while (this._items.length > 0) {
         const ev = this._items[0];
-        const endpoint =
-          ev.type === "plant" ? "/api/learn/plant" : "/api/review/result";
-        const body =
-          ev.type === "plant"
-            ? {
-                word_id: ev.word_id,
-                result_id: ev.result_id,
-                mistakes: ev.mistakes ?? 0,
-              }
-            : {
-                word_id: ev.word_id,
-                result_id: ev.result_id,
-                first_try_correct: Boolean(ev.first_try_correct),
-              };
+        let endpoint;
+        let body;
+        if (ev.type === "plant") {
+          endpoint = "/api/learn/plant";
+          body = {
+            word_id: ev.word_id,
+            result_id: ev.result_id,
+            mistakes: ev.mistakes ?? 0,
+          };
+        } else if (ev.type === "pattern_plant") {
+          endpoint = "/api/patterns/plant";
+          body = {
+            pattern_code: ev.pattern_code,
+            result_id: ev.result_id,
+            mistakes: ev.mistakes ?? 0,
+          };
+        } else if (ev.type === "pattern_result") {
+          endpoint = "/api/patterns/result";
+          body = {
+            pattern_code: ev.pattern_code,
+            result_id: ev.result_id,
+            first_try_correct: Boolean(ev.first_try_correct),
+            resolves_mistake_ids: Array.isArray(ev.resolves_mistake_ids)
+              ? ev.resolves_mistake_ids
+              : [],
+            resolve_only: Boolean(ev.resolve_only),
+          };
+        } else if (ev.type === "mistake") {
+          endpoint = "/api/mistakes";
+          body = {
+            pattern_code: ev.pattern_code,
+            word_id: ev.word_id || null,
+            exercise_kind: ev.exercise_kind,
+            user_text: ev.user_text,
+            self_graded: ev.self_graded !== false,
+          };
+        } else {
+          endpoint = "/api/review/result";
+          body = {
+            word_id: ev.word_id,
+            result_id: ev.result_id,
+            first_try_correct: Boolean(ev.first_try_correct),
+          };
+        }
 
         let delivered = false;
         let permanentDrop = false;
@@ -518,5 +548,294 @@ export class Outbox {
     }
 
     return { sent, remaining: this._items.length };
+  }
+}
+
+/* ===========================
+ * Sprint 3: Pattern Session Engine (F2)
+ * =========================== */
+
+export function normalizeSentence(s) {
+  return String(s ?? "")
+    .replace(/[\u2019\u2018`]/g, "'")
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .replace(/[.?!]+$/g, "")
+    .trim();
+}
+
+export function isAiGradedKind(kind) {
+  return kind === "translate" || kind === "compose";
+}
+
+/**
+ * Create a pure pattern practice session from `GET /api/patterns/session` items.
+ */
+export function createPatternSession(items, opts = {}) {
+  const uuidFn = opts.uuid || generateUuid;
+  const entries = (items || []).map((item, idx) => ({
+    item,
+    index: idx,
+    slotKind: item.slot_kind || "due",
+    patternCode: item.pattern_code,
+    firstAttemptDone: false,
+    firstTryCorrect: true,
+    almostUsed: false,
+    completed: false,
+  }));
+
+  const newPatterns = new Map();
+  const duePatterns = new Map();
+  const resolvedMistakesByPattern = new Map();
+
+  for (const e of entries) {
+    if (e.slotKind === "new") {
+      const st = newPatterns.get(e.patternCode) || {
+        total: 0,
+        completed: 0,
+        mistakes: 0,
+        emitted: false,
+      };
+      st.total += 1;
+      newPatterns.set(e.patternCode, st);
+    } else if (e.slotKind === "due") {
+      const st = duePatterns.get(e.patternCode) || {
+        total: 0,
+        completed: 0,
+        firstTryCorrect: true,
+        emitted: false,
+      };
+      st.total += 1;
+      duePatterns.set(e.patternCode, st);
+    }
+  }
+
+  return {
+    mode: "pattern",
+    uuidFn,
+    entries,
+    queue: entries.slice(),
+    current: null,
+    newPatterns,
+    duePatterns,
+    resolvedMistakesByPattern,
+    totalItems: entries.length,
+    completedItems: 0,
+    plantedPatterns: [],
+    reviewedPatterns: [],
+    newMistakesCount: 0,
+  };
+}
+
+export function nextPatternExercise(session) {
+  if (session.current) return session.current.item;
+  if (session.queue.length === 0) return null;
+  session.current = session.queue.shift();
+  session.current.almostUsed = false;
+  return session.current.item;
+}
+
+export function isPatternSessionDone(session) {
+  return !session.current && session.queue.length === 0;
+}
+
+/**
+ * Submit an answer for the current pattern exercise.
+ * - For `pick_intent`: `input` is option id string or `{ answer }`.
+ * - For `fill_blank`: `input` is typed string or `{ answer }`.
+ * - For `reorder`: `input` is string or token array or `{ answer }`.
+ * - For `translate` / `compose`: `input` is `{ correct, selfGraded?, userText? }`.
+ */
+export function submitPatternAnswer(session, input) {
+  const entry = session.current;
+  if (!entry) {
+    throw new Error("No active pattern exercise");
+  }
+  const item = entry.item;
+  const kind = item.kind;
+  const events = [];
+
+  if (isAiGradedKind(kind)) {
+    const payload = typeof input === "object" && input !== null ? input : { correct: Boolean(input) };
+    const correct = Boolean(payload.correct);
+    const selfGraded = Boolean(payload.selfGraded);
+
+    if (!entry.firstAttemptDone) {
+      entry.firstAttemptDone = true;
+      entry.firstTryCorrect = correct;
+    }
+
+    if (!correct) {
+      session.newMistakesCount += 1;
+      if (entry.slotKind === "due") {
+        const dst = session.duePatterns.get(entry.patternCode);
+        if (dst) dst.firstTryCorrect = false;
+      }
+      if (selfGraded) {
+        events.push({
+          type: "mistake",
+          result_id: session.uuidFn(),
+          pattern_code: entry.patternCode,
+          word_id: item.word_id || null,
+          exercise_kind: kind,
+          user_text: String(payload.userText || "").trim() || "(tự chấm sai)",
+          self_graded: true,
+        });
+      }
+    }
+
+    // AI-graded / self-graded items are NEVER re-queued in the same session.
+    entry.completed = true;
+    session.completedItems += 1;
+    session.current = null;
+    finalizePatternEntry(session, entry, events);
+
+    return {
+      status: correct ? "correct" : "wrong",
+      requeued: false,
+      events,
+      done: isPatternSessionDone(session),
+    };
+  }
+
+  // Self-graded (code-graded) exercises: pick_intent, fill_blank, reorder
+  const rawAnswer =
+    typeof input === "object" && input !== null && !Array.isArray(input)
+      ? input.answer
+      : input;
+
+  let status = "wrong";
+  if (kind === "pick_intent") {
+    const expected = item.pick_intent?.answer_id;
+    status = String(rawAnswer ?? "") === String(expected ?? "") ? "correct" : "wrong";
+  } else if (kind === "fill_blank") {
+    const expected = item.fill_blank?.answer ?? "";
+    const normIn = normalizeAnswer(rawAnswer);
+    const normExp = normalizeAnswer(expected);
+    if (normIn === normExp) {
+      status = "correct";
+    } else if (!entry.almostUsed && isAlmost(rawAnswer, expected)) {
+      entry.almostUsed = true;
+      return {
+        status: "almost",
+        requeued: false,
+        events,
+        done: false,
+      };
+    } else {
+      status = "wrong";
+    }
+  } else if (kind === "reorder") {
+    const joined = Array.isArray(rawAnswer) ? rawAnswer.join(" ") : String(rawAnswer ?? "");
+    const expected = item.reorder?.answer ?? "";
+    status = normalizeSentence(joined) === normalizeSentence(expected) ? "correct" : "wrong";
+  }
+
+  const isFirstAttempt = !entry.firstAttemptDone;
+  if (isFirstAttempt) {
+    entry.firstAttemptDone = true;
+    entry.firstTryCorrect = status === "correct";
+  }
+
+  if (status === "correct") {
+    entry.completed = true;
+    session.completedItems += 1;
+    session.current = null;
+    finalizePatternEntry(session, entry, events);
+    return {
+      status: "correct",
+      requeued: false,
+      events,
+      done: isPatternSessionDone(session),
+    };
+  }
+
+  // Wrong on code-graded item -> mark pattern mistake and re-insert after 3 items.
+  if (entry.slotKind === "new") {
+    const nst = session.newPatterns.get(entry.patternCode);
+    if (nst) nst.mistakes += 1;
+  } else if (entry.slotKind === "due") {
+    const dst = session.duePatterns.get(entry.patternCode);
+    if (dst) dst.firstTryCorrect = false;
+  }
+
+  session.current = null;
+  const insertAt = Math.min(3, session.queue.length);
+  session.queue.splice(insertAt, 0, entry);
+
+  return {
+    status: "wrong",
+    requeued: true,
+    events,
+    done: false,
+  };
+}
+
+function finalizePatternEntry(session, entry, events) {
+  const code = entry.patternCode;
+
+  if (entry.slotKind === "new") {
+    const nst = session.newPatterns.get(code);
+    if (nst) {
+      nst.completed += 1;
+      if (!nst.emitted && nst.completed >= nst.total) {
+        nst.emitted = true;
+        session.plantedPatterns.push(code);
+        events.push({
+          type: "pattern_plant",
+          pattern_code: code,
+          result_id: session.uuidFn(),
+          mistakes: nst.mistakes,
+        });
+      }
+    }
+    return;
+  }
+
+  if (entry.slotKind === "mistake") {
+    if (entry.firstTryCorrect && entry.item.mistake_id) {
+      const list = session.resolvedMistakesByPattern.get(code) || [];
+      if (!list.includes(entry.item.mistake_id)) {
+        list.push(entry.item.mistake_id);
+      }
+      session.resolvedMistakesByPattern.set(code, list);
+
+      // If this pattern has no `due` items in this session, emit resolve_only right away.
+      if (!session.duePatterns.has(code)) {
+        events.push({
+          type: "pattern_result",
+          pattern_code: code,
+          result_id: session.uuidFn(),
+          first_try_correct: true,
+          resolves_mistake_ids: [entry.item.mistake_id],
+          resolve_only: true,
+        });
+      }
+    }
+    return;
+  }
+
+  if (entry.slotKind === "due") {
+    const dst = session.duePatterns.get(code);
+    if (dst) {
+      dst.completed += 1;
+      if (!dst.emitted && dst.completed >= dst.total) {
+        dst.emitted = true;
+        session.reviewedPatterns.push({
+          pattern_code: code,
+          first_try_correct: dst.firstTryCorrect,
+        });
+        const resolves = session.resolvedMistakesByPattern.get(code) || [];
+        events.push({
+          type: "pattern_result",
+          pattern_code: code,
+          result_id: session.uuidFn(),
+          first_try_correct: dst.firstTryCorrect,
+          resolves_mistake_ids: resolves,
+          resolve_only: false,
+        });
+      }
+    }
   }
 }
