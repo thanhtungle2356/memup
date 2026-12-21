@@ -55,8 +55,14 @@ pub fn build_router(
             "/api/patterns/session",
             get(routes::api::get_patterns_session),
         )
-        .route("/api/patterns/grade", post(routes::api::post_patterns_grade))
-        .route("/api/patterns/plant", post(routes::api::post_patterns_plant))
+        .route(
+            "/api/patterns/grade",
+            post(routes::api::post_patterns_grade),
+        )
+        .route(
+            "/api/patterns/plant",
+            post(routes::api::post_patterns_plant),
+        )
         .route(
             "/api/patterns/result",
             post(routes::api::post_patterns_result),
@@ -683,7 +689,9 @@ mod tests {
             }
             let mut map = self.pattern_progress.lock().await;
             let Some(existing) = map.get_mut(&req.pattern_code) else {
-                return Err(error::ApiError::NotFound("pattern progress not found".to_string()));
+                return Err(error::ApiError::NotFound(
+                    "pattern progress not found".to_string(),
+                ));
             };
             if req.resolve_only || existing.last_result_id == req.result_id {
                 return Ok(existing.clone());

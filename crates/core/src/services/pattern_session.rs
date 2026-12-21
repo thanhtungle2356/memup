@@ -211,7 +211,7 @@ pub fn review_kind_for_pattern_level(level: u8, seed: u64) -> ExerciseKind {
         3 => ExerciseKind::Reorder,
         4 => ExerciseKind::Translate,
         _ => {
-            if seed % 2 == 0 {
+            if seed.is_multiple_of(2) {
                 ExerciseKind::Compose
             } else {
                 ExerciseKind::Translate
@@ -240,8 +240,7 @@ pub fn choose_new_pattern(
         .iter()
         .map(|p| p.pattern_code.as_str())
         .collect();
-    let pat_map: HashMap<&str, &Pattern> =
-        patterns.iter().map(|p| (p.code.as_str(), p)).collect();
+    let pat_map: HashMap<&str, &Pattern> = patterns.iter().map(|p| (p.code.as_str(), p)).collect();
 
     let mut ordered_intents: Vec<&Intent> = intents.iter().collect();
     ordered_intents.sort_by_key(|i| i.order);
@@ -261,7 +260,7 @@ pub fn choose_new_pattern(
                 .filter(|pw| pw.word.fit_patterns.iter().any(|c| c == code))
                 .collect();
             // Prefer most recently planted words first.
-            matching.sort_by(|a, b| b.planted_at.cmp(&a.planted_at));
+            matching.sort_by_key(|a| std::cmp::Reverse(a.planted_at));
             if matching.len() >= min_words {
                 let words = matching.into_iter().map(|pw| pw.word.clone()).collect();
                 return Some((pat.clone(), words));
@@ -282,7 +281,7 @@ fn pick_word_for_pattern(
         .iter()
         .filter(|pw| pw.word.id.is_some() && pw.word.fit_patterns.iter().any(|c| c == pattern_code))
         .collect();
-    matching.sort_by(|a, b| b.planted_at.cmp(&a.planted_at));
+    matching.sort_by_key(|a| std::cmp::Reverse(a.planted_at));
 
     if matching.is_empty() {
         return None;
@@ -491,7 +490,10 @@ pub fn plan_session(input: &SessionPlanInput<'_>) -> SessionPlan {
 
     let empty_reason = if slots.is_empty() {
         if input.planted_words.is_empty() {
-            Some("Bạn chưa trồng từ nào ở F1. Hãy học ít nhất 3 từ trước khi luyện mẫu câu nhé!".to_string())
+            Some(
+                "Bạn chưa trồng từ nào ở F1. Hãy học ít nhất 3 từ trước khi luyện mẫu câu nhé!"
+                    .to_string(),
+            )
         } else {
             Some(format!(
                 "Chưa có mẫu câu nào đủ {} từ đã trồng phù hợp và chưa có mẫu đến hạn ôn.",
@@ -511,6 +513,7 @@ pub fn plan_session(input: &SessionPlanInput<'_>) -> SessionPlan {
 }
 
 /// Build an `ExerciseItem` for a planned slot from a selected sentence and distractor pool.
+#[allow(clippy::too_many_arguments)]
 pub fn build_exercise(
     id: String,
     slot: &SessionSlot,
@@ -588,7 +591,12 @@ pub fn build_exercise(
         ExerciseKind::Compose => {
             let hint_vi = word
                 .and_then(|w| w.meaning_display())
-                .map(|m| format!("Dùng từ '{}' ({m}) theo mẫu {}.", target_word_str, pattern.structure))
+                .map(|m| {
+                    format!(
+                        "Dùng từ '{}' ({m}) theo mẫu {}.",
+                        target_word_str, pattern.structure
+                    )
+                })
                 .unwrap_or_else(|| format!("Đặt một câu theo mẫu {}.", pattern.structure));
             compose_payload = Some(ComposePayload {
                 structure: pattern.structure.clone(),
@@ -775,7 +783,9 @@ pub async fn build_session(
         })
         .collect();
 
-    let mistake_opts = FindOptions::builder().sort(doc! { "created_at": 1 }).build();
+    let mistake_opts = FindOptions::builder()
+        .sort(doc! { "created_at": 1 })
+        .build();
     let unresolved_mistakes: Vec<Mistake> = mistakes_collection(db)
         .find(doc! { "resolved_at": bson::Bson::Null })
         .with_options(mistake_opts)
@@ -821,14 +831,12 @@ pub async fn build_session(
         });
     }
 
-    let pat_map: HashMap<&str, &Pattern> =
-        patterns.iter().map(|p| (p.code.as_str(), p)).collect();
+    let pat_map: HashMap<&str, &Pattern> = patterns.iter().map(|p| (p.code.as_str(), p)).collect();
     let word_map: HashMap<ObjectId, &Word> = planted_words
         .iter()
         .filter_map(|pw| pw.word.id.map(|id| (id, &pw.word)))
         .collect();
-    let intent_map: HashMap<&str, &Intent> =
-        intents.iter().map(|i| (i.code.as_str(), i)).collect();
+    let intent_map: HashMap<&str, &Intent> = intents.iter().map(|i| (i.code.as_str(), i)).collect();
     let intent_names: HashMap<String, String> = intents
         .iter()
         .map(|i| (i.code.clone(), i.name_vi.clone()))
@@ -849,7 +857,13 @@ pub async fn build_session(
 
     if !pairs_to_ensure.is_empty() {
         let store = MongoSentenceBankStore::new(db);
-        let _ = ensure_sentences(&store, llm, &pairs_to_ensure, DEFAULT_MIN_SENTENCES_PER_PAIR).await;
+        let _ = ensure_sentences(
+            &store,
+            llm,
+            &pairs_to_ensure,
+            DEFAULT_MIN_SENTENCES_PER_PAIR,
+        )
+        .await;
     }
 
     // Load all seed sentences + cached sentences for the target word IDs in this session.
@@ -1176,7 +1190,10 @@ mod tests {
 
     #[test]
     fn review_kind_matches_level_table() {
-        assert_eq!(review_kind_for_pattern_level(1, 0), ExerciseKind::PickIntent);
+        assert_eq!(
+            review_kind_for_pattern_level(1, 0),
+            ExerciseKind::PickIntent
+        );
         assert_eq!(review_kind_for_pattern_level(2, 0), ExerciseKind::FillBlank);
         assert_eq!(review_kind_for_pattern_level(3, 0), ExerciseKind::Reorder);
         assert_eq!(review_kind_for_pattern_level(4, 0), ExerciseKind::Translate);
@@ -1190,10 +1207,8 @@ mod tests {
         let intents = default_intents();
         let patterns = default_patterns();
         let seeds = default_seed_sentences();
-        let intent_names: HashMap<String, String> = intents
-            .into_iter()
-            .map(|i| (i.code, i.name_vi))
-            .collect();
+        let intent_names: HashMap<String, String> =
+            intents.into_iter().map(|i| (i.code, i.name_vi)).collect();
         let pat = patterns.iter().find(|p| p.code == "2@1").unwrap();
         let correct_sentence = seeds.iter().find(|s| s.pattern_code == "2@1").unwrap();
 
@@ -1220,12 +1235,12 @@ mod tests {
         let pi = item.pick_intent.expect("pick_intent payload");
         assert_eq!(pi.options.len(), 4);
         let opt_intents: HashSet<&str> = pi.options.iter().map(|o| o.intent.as_str()).collect();
-        assert_eq!(opt_intents.len(), 4, "all 4 options must be from 4 distinct intents");
-        let answers: Vec<_> = pi
-            .options
-            .iter()
-            .filter(|o| o.id == pi.answer_id)
-            .collect();
+        assert_eq!(
+            opt_intents.len(),
+            4,
+            "all 4 options must be from 4 distinct intents"
+        );
+        let answers: Vec<_> = pi.options.iter().filter(|o| o.id == pi.answer_id).collect();
         assert_eq!(answers.len(), 1);
         assert_eq!(answers[0].en, correct_sentence.en);
     }

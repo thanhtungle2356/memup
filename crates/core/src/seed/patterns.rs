@@ -351,7 +351,9 @@ pub fn default_patterns() -> Vec<Pattern> {
 
 fn seed_context_vi(pattern_code: &str, idx: usize) -> &'static str {
     match (pattern_code, idx) {
-        ("1@1", 0) => "Điện thoại cũ của bạn bị hỏng và bạn nói với bạn mình về nhu cầu mua máy mới.",
+        ("1@1", 0) => {
+            "Điện thoại cũ của bạn bị hỏng và bạn nói với bạn mình về nhu cầu mua máy mới."
+        }
         ("1@1", 1) => "Bạn vừa làm việc cả ngày rất mệt và muốn dừng lại để hồi sức.",
         ("2@1", 0) => "Bạn đang đứng trước quầy quán cà phê và gọi đồ uống với nhân viên.",
         ("2@1", 1) => "Bạn gọi điện đến nhà hàng để giữ chỗ cho bữa tối.",
@@ -387,7 +389,7 @@ pub(crate) fn normalize_seed_en_key(en: &str) -> String {
         .join(" ")
         .to_ascii_lowercase();
     collapsed
-        .trim_end_matches(|c: char| matches!(c, '.' | '?' | '!'))
+        .trim_end_matches(['.', '?', '!'])
         .trim()
         .to_string()
 }
@@ -560,7 +562,11 @@ mod tests {
             assert_eq!(p.level, 1);
             assert_eq!(p.cefr_range, vec!["A1", "A2"]);
             assert_eq!(p.examples.len(), 2);
-            assert!(!p.note_vi.trim().is_empty(), "missing note_vi for {}", p.code);
+            assert!(
+                !p.note_vi.trim().is_empty(),
+                "missing note_vi for {}",
+                p.code
+            );
             for ex in &p.examples {
                 assert!(!ex.en.trim().is_empty());
                 assert!(!ex.vi.trim().is_empty());
@@ -569,9 +575,9 @@ mod tests {
                 assert!(is_valid_pos(pos));
             }
 
-            let intent = intent_map
-                .get(p.intent.as_str())
-                .unwrap_or_else(|| panic!("pattern {} references unknown intent {}", p.code, p.intent));
+            let intent = intent_map.get(p.intent.as_str()).unwrap_or_else(|| {
+                panic!("pattern {} references unknown intent {}", p.code, p.intent)
+            });
             assert!(
                 intent.patterns.contains(&p.code),
                 "intent {} does not list pattern {}",
@@ -613,7 +619,11 @@ mod tests {
         assert_eq!(sentences.len(), 24);
         let mut keys = HashSet::new();
         for s in &sentences {
-            assert!(keys.insert(s.en_key.clone()), "duplicate en_key {}", s.en_key);
+            assert!(
+                keys.insert(s.en_key.clone()),
+                "duplicate en_key {}",
+                s.en_key
+            );
             assert_eq!(s.source, SentenceSource::Seed);
             assert!(s.target_word_id.is_none());
             assert!(!s.context_vi.trim().is_empty());

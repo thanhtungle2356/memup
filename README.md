@@ -1,13 +1,13 @@
-# memup — English Daily (Sprint 0 & 1)
+# memup — English Daily
 
 Web app cá nhân luyện tiếng Anh hằng ngày, chạy trên một service Rust (`axum`) duy nhất kèm MongoDB Atlas M0 (free), Gemini/Groq API (free tier) và giao diện HTML/CSS/JS thuần (không cần bước build frontend).
 
 ## Cấu trúc dự án
 
-- `crates/core` — Logic nghiệp vụ, model MongoDB, taxonomy (CEFR / track / 19 chủ đề / stopword), lớp LLM (`GeminiProvider`, `GroqProvider`, `LlmRouter`), importer (PREP, Memrise JSON), dịch vụ gán nhãn, bổ sung lười, sinh từ AI, chọn lô từ hằng ngày.
+- `crates/core` — Logic nghiệp vụ, model MongoDB, taxonomy, SRS dùng chung (`SrsState`), lớp LLM (`GeminiProvider`, `GroqProvider`, `LlmRouter`), importer (PREP, Memrise JSON), dịch vụ F1 (gán nhãn, bổ sung lười, sinh từ, chọn lô từ hằng ngày) và F2 (`sentence_check`, `sentence_bank`, `pattern_session`, `pattern_grade`).
 - `crates/server` — HTTP server Axum phục vụ `/health`, REST API `/api/...` (bảo vệ bằng HTTP Basic Auth constant-time) và static files trong `web/`.
 - `crates/cli` — CLI chạy trên máy cá nhân (`seed-patterns`, `import-prepedu`, `import-memrise`, `label`).
-- `web/` — Giao diện mobile-first (`index.html`, `words.html`, `generate.html`, `settings.html`, `app.css`, `app.js`), hỗ trợ light mode (calm teal/coral/gold) và dark mode (`prefers-color-scheme: dark`, slate/amber).
+- `web/` — Giao diện mobile-first (`index.html`, `learn.html`, `review.html`, `patterns.html`, `intents.html`, `words.html`, `generate.html`, `settings.html`, `engine.js`, `audio.js`, `app.css`, `app.js`).
 
 ## Biến môi trường
 
@@ -38,7 +38,7 @@ cargo run -p server
 2. Chạy lần lượt các lệnh seed & import:
 
 ```bash
-# 1. Seed 12 mẫu câu nền (level 1, A1-A2)
+# 1. Seed 7 ý định, 12 mẫu câu nền (level 1, A1-A2) và 24 câu seed
 cargo run -p cli -- seed-patterns
 
 # 2. Import từ vựng Memrise từ dumps/memrise/ (chạy trước PREP để ưu tiên cấp độ & audio)
@@ -104,6 +104,26 @@ Trên Render, đặt biến môi trường `LLM_PRIMARY=groq` trên Dashboard (h
   - Chạy chuỗi CLI thật (`seed-patterns`, `import-memrise`, `import-prepedu`, `label`).
   - Push lên GitHub để xác nhận CI xanh và kết nối Render Blueprint.
 
+## Feature 2: Luyện mẫu câu theo ý định (Sprint 3)
+
+### Luồng hoạt động
+- **7 ý định giao tiếp** (`intents`) nhóm **12 mẫu câu cấp 1** (`patterns`). Mỗi ngày mở tối đa `new_patterns_per_day` (mặc định `1`) mẫu mới khi đã có ít nhất `min_words_per_new_pattern` (mặc định `3`) từ đã trồng ở F1 có `fit_patterns` chứa mẫu đó.
+- **Mở mẫu mới:** hiển thị ý định trước, cấu trúc, ghi chú (`note_vi`), so sánh với mẫu anh em, 2 ví dụ có nút nghe (`audio.js`), rồi luyện 3 bài trồng (`pick_intent`, `fill_blank`, `reorder`) → tạo `pattern_progress` cấp 1 (hạn 00:00 ngày mai giờ Việt Nam).
+- **Ôn tập theo cấp SRS (thang 1, 3, 7, 14, 30, 90 ngày dùng chung `SrsState` với F1):**
+  - Cấp 1: `pick_intent` · Cấp 2: `fill_blank` · Cấp 3: `reorder` · Cấp 4: `translate` · Cấp 5–6: `compose` hoặc `translate`.
+  - Mỗi mẫu đến hạn gồm 2 bài với 2 từ khác nhau; chỉ tính đúng SRS khi cả 2 bài đúng ở lần đầu. Ngày chỉ học mẫu câu vẫn giữ nguyên streak.
+- **Sổ lỗi (`mistakes`):** bài `translate`/`compose` sai không hỏi lại ngay trong phiên mà lưu vào `mistakes` để phiên sau hỏi lại bằng câu khác và đánh dấu đã giải quyết khi đúng lần đầu.
+
+### Ngân hàng câu, trần AI & dự phòng khi hết quota
+- **Ngân hàng câu (`sentences`):** AI sinh 2 câu mỗi cặp `(word, pattern)` theo batch tối đa 10 từ, kiểm tra bằng code (`sentence_check`: chữ ký regex, từ mục tiêu, độ dài theo CEFR, không lộ đáp án trong `context_vi`) rồi cache vĩnh viễn.
+- **Dự phòng 3 tầng khi AI lỗi/hết quota:** (1) câu đã cache trong `sentences` → (2) ví dụ trong `words.examples` chứa từ và khớp chữ ký mẫu → (3) 24 câu ví dụ seed (`source = seed`).
+- **Chấm bài bằng AI (`POST /api/patterns/grade`):**
+  - `pick_intent`, `fill_blank`, `reorder` chấm 100% bằng code (0 request AI).
+  - `translate` kiểm tra khớp đáp án mẫu sau chuẩn hóa trước (`source = exact`, 0 request AI).
+  - Trần chấm AI mặc định `ai_grading_daily_cap = 60` lần/ngày (đếm trong `daily_stats.ai_gradings`). Nếu vượt trần, mọi provider lỗi, hoặc quá timeout 45 giây ở client → trả `source = unavailable` kèm đáp án/ví dụ mẫu để người học tự đối chiếu ("Mình đúng" / "Mình sai").
+
 ## Nợ kỹ thuật
 
 - **`GET /api/words` (`crates/server/src/service.rs`):** Hiện chạy 6 truy vấn `count_documents` tuần tự cho 6 cấp CEFR để tính `stats_by_cefr`. Hoãn sang đợt tối ưu sau: gộp thành 1 MongoDB aggregation (`$group` theo `$cefr`) để giảm số round-trip trên Atlas M0.
+- **`POST /api/mistakes` (`crates/server/src/service.rs`):** Hiện dedup retry ở client (`Outbox` theo `result_id`), chưa lưu `client_event_id` unique trên server cho lỗi tự chấm; có thể bổ sung ở Sprint 4 nếu cần chống trùng tuyệt đối khi mở nhiều tab.
+- **`GET /api/patterns/session` & `GET /api/intents` (`crates/server/src/service.rs`):** Nạp danh sách `progress` và `words` vào bộ nhớ để đếm `available_words`; đủ nhanh cho vài nghìn từ cá nhân, có thể chuyển sang aggregation pipeline khi kho từ lớn hơn.

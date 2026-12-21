@@ -41,7 +41,7 @@ pub fn normalize_sentence(s: &str) -> String {
         .join(" ")
         .to_ascii_lowercase();
     collapsed
-        .trim_end_matches(|c: char| matches!(c, '.' | '?' | '!'))
+        .trim_end_matches(['.', '?', '!'])
         .trim()
         .to_string()
 }
@@ -159,7 +159,10 @@ pub fn build_blank(en: &str, target_form: &str) -> Option<String> {
     }
     let normalized = normalize_apostrophes(en);
     let pattern = format!(r"\b{}\b", regex::escape(&form));
-    let re = RegexBuilder::new(&pattern).case_insensitive(true).build().ok()?;
+    let re = RegexBuilder::new(&pattern)
+        .case_insensitive(true)
+        .build()
+        .ok()?;
     let m = re.find(&normalized)?;
     let mut out = String::with_capacity(normalized.len() + 3);
     out.push_str(&normalized[..m.start()]);
@@ -173,7 +176,7 @@ pub fn build_blank(en: &str, target_form: &str) -> Option<String> {
 pub fn shuffle_tokens(en: &str, seed: u64) -> Option<Vec<String>> {
     let cleaned = normalize_apostrophes(en)
         .trim()
-        .trim_end_matches(|c: char| matches!(c, '.' | '?' | '!'))
+        .trim_end_matches(['.', '?', '!'])
         .trim()
         .to_string();
     let original: Vec<String> = cleaned.split_whitespace().map(|t| t.to_string()).collect();
@@ -282,7 +285,11 @@ mod tests {
             ("6@1", "We're meeting at noon.", "We meet at noon."),
             ("7@1", "She has to leave early.", "She should leave early."),
             ("8@1", "Shall I open the door?", "Will I open the door?"),
-            ("9@1", "I visited Da Nang last month.", "I visit Da Nang every year."),
+            (
+                "9@1",
+                "I visited Da Nang last month.",
+                "I visit Da Nang every year.",
+            ),
             ("10@1", "I bought some bread.", "I buy some bread."),
             ("11@1", "I went to the park.", "I went home."),
             ("12@1", "I didn’t see him.", "I saw him."),

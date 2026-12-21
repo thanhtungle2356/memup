@@ -205,7 +205,11 @@ JSON shape: {{\"correct\": bool, \"uses_pattern\": bool, \"uses_target_word\": b
     )
 }
 
-fn build_unavailable_reference(kind: &str, reference_en: Option<&str>, pattern: &Pattern) -> String {
+fn build_unavailable_reference(
+    kind: &str,
+    reference_en: Option<&str>,
+    pattern: &Pattern,
+) -> String {
     if kind == "translate" {
         if let Some(r) = reference_en.map(str::trim).filter(|s| !s.is_empty()) {
             return r.to_string();
@@ -247,7 +251,12 @@ pub async fn grade_submission(
         .map_err(GradeError::Internal)?
         .ok_or_else(|| GradeError::NotFound(format!("pattern '{}' not found", req.pattern_code)))?;
 
-    let word_oid = match req.word_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let word_oid = match req
+        .word_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(raw) => Some(
             ObjectId::parse_str(raw)
                 .map_err(|_| GradeError::BadRequest(format!("invalid word_id '{raw}'")))?,
@@ -314,13 +323,7 @@ pub async fn grade_submission(
     }
 
     // 3. Call LLM providers sequentially, falling back on transport OR malformed/invalid JSON.
-    let prompt = build_grading_prompt(
-        &kind,
-        &pattern,
-        &target_word,
-        user_text,
-        req.vi.as_deref(),
-    );
+    let prompt = build_grading_prompt(&kind, &pattern, &target_word, user_text, req.vi.as_deref());
 
     let mut valid_ai: Option<RawGradeJson> = None;
     for provider_name in llm.provider_names() {
@@ -390,9 +393,7 @@ pub async fn grade_submission(
     };
 
     let clean_tags = filter_error_tags(&raw.error_tags);
-    let corrected = if final_correct {
-        user_text.to_string()
-    } else if raw.corrected.trim().is_empty() {
+    let corrected = if final_correct || raw.corrected.trim().is_empty() {
         user_text.to_string()
     } else {
         raw.corrected.trim().to_string()

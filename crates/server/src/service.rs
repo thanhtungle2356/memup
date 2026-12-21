@@ -511,7 +511,8 @@ pub trait AppService: Send + Sync {
     async fn list_patterns(&self) -> Result<Vec<PatternDto>, ApiError>;
     async fn pattern_session(&self) -> Result<PatternSessionResponse, ApiError>;
     async fn grade_pattern(&self, req: GradeRequest) -> Result<GradeResponse, ApiError>;
-    async fn plant_pattern(&self, req: PlantPatternRequest) -> Result<PatternProgressDto, ApiError>;
+    async fn plant_pattern(&self, req: PlantPatternRequest)
+        -> Result<PatternProgressDto, ApiError>;
     async fn submit_pattern_result(
         &self,
         req: PatternResultRequest,
@@ -907,7 +908,9 @@ impl AppService for MongoAppService {
             .await
             .map_err(|e| ApiError::Internal(e.to_string()))?
             .unwrap_or_else(|| self.default_settings.clone());
-        let ai_gradings_left = settings.ai_grading_daily_cap.saturating_sub(ai_gradings_used);
+        let ai_gradings_left = settings
+            .ai_grading_daily_cap
+            .saturating_sub(ai_gradings_used);
 
         let now_bson = bson::to_bson(&now).map_err(|e| ApiError::Internal(e.to_string()))?;
         let patterns_due = pattern_progress_collection(&self.db)
@@ -1494,7 +1497,10 @@ impl AppService for MongoAppService {
             })
     }
 
-    async fn plant_pattern(&self, req: PlantPatternRequest) -> Result<PatternProgressDto, ApiError> {
+    async fn plant_pattern(
+        &self,
+        req: PlantPatternRequest,
+    ) -> Result<PatternProgressDto, ApiError> {
         let code = req.pattern_code.trim();
         let result_id = req.result_id.trim();
         if code.is_empty() || result_id.is_empty() {
@@ -1679,7 +1685,12 @@ impl AppService for MongoAppService {
             .map_err(|e| ApiError::Internal(e.to_string()))?
             .ok_or_else(|| ApiError::NotFound(format!("pattern '{code}' not found")))?;
 
-        let word_id = match req.word_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let word_id = match req
+            .word_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(raw) => Some(
                 ObjectId::parse_str(raw)
                     .map_err(|_| ApiError::BadRequest(format!("invalid word_id '{raw}'")))?,
