@@ -1,5 +1,5 @@
 use axum::{
-    http::{header, HeaderValue, StatusCode},
+    http::StatusCode,
     response::{IntoResponse, Response},
     Json,
 };
@@ -21,8 +21,10 @@ pub enum ApiError {
     BadRequest(String),
     NotReady(String),
     Unauthorized(String),
+    Forbidden(String),
     NotFound(String),
     Conflict(String),
+    TooManyRequests(String),
     LlmUnavailable(String),
     Internal(String),
 }
@@ -33,8 +35,10 @@ impl ApiError {
             Self::BadRequest(msg) => (StatusCode::BAD_REQUEST, "bad_request", msg),
             Self::NotReady(msg) => (StatusCode::BAD_REQUEST, "not_ready", msg),
             Self::Unauthorized(msg) => (StatusCode::UNAUTHORIZED, "unauthorized", msg),
+            Self::Forbidden(msg) => (StatusCode::FORBIDDEN, "forbidden", msg),
             Self::NotFound(msg) => (StatusCode::NOT_FOUND, "not_found", msg),
             Self::Conflict(msg) => (StatusCode::CONFLICT, "conflict", msg),
+            Self::TooManyRequests(msg) => (StatusCode::TOO_MANY_REQUESTS, "too_many_requests", msg),
             Self::LlmUnavailable(msg) => (StatusCode::BAD_GATEWAY, "llm_unavailable", msg),
             Self::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, "internal", msg),
         }
@@ -50,13 +54,6 @@ impl IntoResponse for ApiError {
                 message: msg.to_string(),
             },
         });
-        let mut resp = (status, body).into_response();
-        if status == StatusCode::UNAUTHORIZED {
-            resp.headers_mut().insert(
-                header::WWW_AUTHENTICATE,
-                HeaderValue::from_static("Basic realm=\"memup\""),
-            );
-        }
-        resp
+        (status, body).into_response()
     }
 }

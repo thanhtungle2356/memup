@@ -3,20 +3,23 @@ pub mod error;
 pub mod routes;
 pub mod service;
 
-use auth::{basic_auth_middleware, BasicAuthConfig};
+use auth::{csrf_middleware, session_auth_middleware, AuthState};
 use axum::{
     middleware,
-    routing::{get, patch, post},
+    routing::{delete, get, patch, post},
     Router,
 };
 use memup_core::llm::router::LlmRouter;
 use service::AppService;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tower_http::{services::ServeDir, trace::TraceLayer};
+use tower_http::{
+    services::{ServeDir, ServeFile},
+    trace::TraceLayer,
+};
 
 pub fn build_router(
-    auth: BasicAuthConfig,
+    auth: AuthState,
     llm: Arc<LlmRouter>,
     svc: Arc<dyn AppService>,
     web_dir: PathBuf,
@@ -77,15 +80,57 @@ pub fn build_router(
         )
         .with_state(svc);
 
-    let protected = Router::new()
+    let auth_api_routes = Router::new()
+        .route("/api/me", get(routes::auth::get_me))
+        .route("/api/sessions", get(routes::auth::list_sessions))
+        .route("/api/sessions/{id}", delete(routes::auth::delete_session))
+        .route(
+            "/api/sessions/revoke-others",
+            post(routes::auth::revoke_other_sessions),
+        )
+        .with_state(auth.clone());
+
+    let protected_api = Router::new()
         .merge(dev_routes)
         .merge(api_routes)
-        .fallback_service(ServeDir::new(web_dir))
-        .layer(middleware::from_fn_with_state(auth, basic_auth_middleware));
+        .merge(auth_api_routes)
+        .layer(middleware::from_fn_with_state(
+            auth.clone(),
+            csrf_middleware,
+        ))
+        .layer(middleware::from_fn_with_state(
+            auth.clone(),
+            session_auth_middleware,
+        ));
+
+    let public_auth_routes = Router::new()
+        .route("/auth/google", get(routes::auth::google_login))
+        .route("/auth/google/callback", get(routes::auth::google_callback))
+        .with_state(auth.clone());
+
+    let logout_route = Router::new()
+        .route("/auth/logout", post(routes::auth::logout))
+        .with_state(auth.clone())
+        .layer(middleware::from_fn_with_state(
+            auth.clone(),
+            csrf_middleware,
+        ));
+
+    let protected_static = Router::new()
+        .fallback_service(ServeDir::new(&web_dir))
+        .layer(middleware::from_fn_with_state(
+            auth,
+            session_auth_middleware,
+        ));
 
     Router::new()
         .route("/health", get(routes::health::health))
-        .merge(protected)
+        .route_service("/login.html", ServeFile::new(web_dir.join("login.html")))
+        .route_service("/app.css", ServeFile::new(web_dir.join("app.css")))
+        .merge(public_auth_routes)
+        .merge(logout_route)
+        .merge(protected_api)
+        .merge(protected_static)
         .layer(TraceLayer::new_for_http())
 }
 
@@ -93,15 +138,20 @@ pub fn build_router(
 mod tests {
     use super::*;
     use async_trait::async_trait;
+    use auth::{
+        extract_cookie, sha256_hex, AuthConfig, GoogleOAuthClient, GoogleUserInfo, IpRateLimiter,
+        OAuthError, SessionStore, CSRF_HEADER_NAME, CSRF_HEADER_VALUE, OAUTH_COOKIE_NAME,
+        SESSION_COOKIE_NAME,
+    };
     use axum::{
         body::Body,
         http::{header, Method, Request, StatusCode},
     };
-    use base64::Engine;
-    use chrono::Utc;
+    use bson::oid::ObjectId;
+    use chrono::{DateTime, Duration, Utc};
     use memup_core::{
         llm::{LlmError, LlmProvider},
-        models::{ExampleSentence, WordSource, WordStatus},
+        models::{ExampleSentence, Session, WordSource, WordStatus},
         seed::patterns::{default_intents, default_patterns},
         services::{
             enrichment::EnrichReport,
@@ -810,25 +860,182 @@ mod tests {
         }
     }
 
-    fn test_router() -> Router {
-        let auth = BasicAuthConfig {
-            user: "me".to_string(),
-            password: "secret".to_string(),
+    struct InMemorySessionStore {
+        sessions: Mutex<Vec<Session>>,
+    }
+
+    impl InMemorySessionStore {
+        fn new() -> Self {
+            Self {
+                sessions: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn with_sessions(sessions: Vec<Session>) -> Self {
+            Self {
+                sessions: Mutex::new(sessions),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl SessionStore for InMemorySessionStore {
+        async fn create_session(&self, mut session: Session) -> Result<Session, error::ApiError> {
+            session.id = Some(session.id.unwrap_or_default());
+            self.sessions.lock().await.push(session.clone());
+            Ok(session)
+        }
+
+        async fn find_active_by_token_hash(
+            &self,
+            token_hash: &str,
+            now: DateTime<Utc>,
+        ) -> Result<Option<Session>, error::ApiError> {
+            let guard = self.sessions.lock().await;
+            Ok(guard
+                .iter()
+                .find(|s| s.token_hash == token_hash && s.expires_at > now)
+                .cloned())
+        }
+
+        async fn touch_last_seen(
+            &self,
+            id: ObjectId,
+            now: DateTime<Utc>,
+        ) -> Result<(), error::ApiError> {
+            let mut guard = self.sessions.lock().await;
+            if let Some(s) = guard.iter_mut().find(|s| s.id == Some(id)) {
+                s.last_seen_at = now;
+            }
+            Ok(())
+        }
+
+        async fn list_active(&self, now: DateTime<Utc>) -> Result<Vec<Session>, error::ApiError> {
+            let guard = self.sessions.lock().await;
+            let mut items: Vec<Session> = guard
+                .iter()
+                .filter(|s| s.expires_at > now)
+                .cloned()
+                .collect();
+            items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+            Ok(items)
+        }
+
+        async fn delete_by_token_hash(&self, token_hash: &str) -> Result<bool, error::ApiError> {
+            let mut guard = self.sessions.lock().await;
+            let before = guard.len();
+            guard.retain(|s| s.token_hash != token_hash);
+            Ok(guard.len() < before)
+        }
+
+        async fn delete_by_id(&self, id: ObjectId) -> Result<bool, error::ApiError> {
+            let mut guard = self.sessions.lock().await;
+            let before = guard.len();
+            guard.retain(|s| s.id != Some(id));
+            Ok(guard.len() < before)
+        }
+
+        async fn delete_others(&self, keep_id: ObjectId) -> Result<u64, error::ApiError> {
+            let mut guard = self.sessions.lock().await;
+            let before = guard.len();
+            guard.retain(|s| s.id == Some(keep_id));
+            Ok((before - guard.len()) as u64)
+        }
+    }
+
+    struct MockGoogleOAuthClient {
+        userinfo: GoogleUserInfo,
+    }
+
+    impl MockGoogleOAuthClient {
+        fn allowing(email: &str, name: &str, email_verified: bool) -> Self {
+            Self {
+                userinfo: GoogleUserInfo {
+                    email: email.to_string(),
+                    email_verified,
+                    name: Some(name.to_string()),
+                },
+            }
+        }
+    }
+
+    #[async_trait]
+    impl GoogleOAuthClient for MockGoogleOAuthClient {
+        async fn exchange_code(
+            &self,
+            code: &str,
+            _code_verifier: &str,
+            _redirect_uri: &str,
+        ) -> Result<String, OAuthError> {
+            if code == "bad-code" {
+                return Err(OAuthError::TokenExchange("invalid grant".to_string()));
+            }
+            Ok("mock-access-token".to_string())
+        }
+
+        async fn fetch_userinfo(&self, _access_token: &str) -> Result<GoogleUserInfo, OAuthError> {
+            Ok(self.userinfo.clone())
+        }
+    }
+
+    const TEST_SESSION_TOKEN: &str = "test-raw-session-token-12345";
+
+    fn test_auth_config() -> AuthConfig {
+        AuthConfig {
+            google_client_id: "test-client-id.apps.googleusercontent.com".to_string(),
+            google_client_secret: "test-secret".to_string(),
+            app_base_url: "https://memup.onrender.com".to_string(),
+            allowed_emails: vec!["me@gmail.com".to_string(), "backup@gmail.com".to_string()],
+            session_ttl_days: 30,
+        }
+    }
+
+    fn build_test_auth_with_seeded_session(
+        oauth: Arc<dyn GoogleOAuthClient>,
+    ) -> (AuthState, Arc<InMemorySessionStore>) {
+        let now = Utc::now();
+        let store = Arc::new(InMemorySessionStore::with_sessions(vec![Session {
+            id: Some(ObjectId::new()),
+            token_hash: sha256_hex(TEST_SESSION_TOKEN),
+            email: "me@gmail.com".to_string(),
+            name: "Tung".to_string(),
+            user_agent: "TestBrowser/1.0".to_string(),
+            ip: "127.0.0.1".to_string(),
+            created_at: now,
+            last_seen_at: now,
+            expires_at: now + Duration::days(30),
+        }]));
+        let auth = AuthState {
+            config: test_auth_config(),
+            sessions: store.clone(),
+            oauth,
+            rate_limiter: IpRateLimiter::default_auth(),
         };
+        (auth, store)
+    }
+
+    fn build_test_app_for_svc(svc: Arc<dyn AppService>) -> Router {
+        let (auth, _) = build_test_auth_with_seeded_session(Arc::new(
+            MockGoogleOAuthClient::allowing("me@gmail.com", "Tung", true),
+        ));
         let llm = Arc::new(LlmRouter::new(vec![Arc::new(DummyLlm)]).unwrap());
-        let svc: Arc<dyn AppService> = Arc::new(MockAppService::new());
         let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
         build_router(auth, llm, svc, web_dir)
     }
 
-    fn auth_header() -> String {
-        let token = base64::engine::general_purpose::STANDARD.encode("me:secret");
-        format!("Basic {token}")
+    fn test_router() -> Router {
+        build_test_app_for_svc(Arc::new(MockAppService::new()))
+    }
+
+    fn session_cookie_header() -> String {
+        format!("{SESSION_COOKIE_NAME}={TEST_SESSION_TOKEN}")
     }
 
     #[tokio::test]
-    async fn health_is_public_without_auth() {
-        let resp = test_router()
+    async fn health_and_app_css_are_public_without_auth() {
+        let app = test_router();
+        let resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/health")
@@ -838,16 +1045,386 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+
+        let css_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/app.css")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(css_resp.status(), StatusCode::OK);
     }
 
     #[tokio::test]
-    async fn root_requires_basic_auth() {
-        let resp = test_router()
+    async fn unauthenticated_root_redirects_to_login_and_api_returns_401() {
+        let app = test_router();
+
+        let root_resp = app
+            .clone()
             .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-        assert!(resp.headers().contains_key(header::WWW_AUTHENTICATE));
+        assert_eq!(root_resp.status(), StatusCode::FOUND);
+        assert_eq!(
+            root_resp
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("/login.html")
+        );
+
+        let api_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/stats/today")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(api_resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(!api_resp.headers().contains_key(header::WWW_AUTHENTICATE));
+    }
+
+    #[tokio::test]
+    async fn oauth_happy_path_creates_hashed_session_and_csrf_and_revocation_work() {
+        let store = Arc::new(InMemorySessionStore::new());
+        let auth = AuthState {
+            config: test_auth_config(),
+            sessions: store.clone(),
+            oauth: Arc::new(MockGoogleOAuthClient::allowing(
+                "Me@Gmail.com",
+                "Tung",
+                true,
+            )),
+            rate_limiter: IpRateLimiter::default_auth(),
+        };
+        let llm = Arc::new(LlmRouter::new(vec![Arc::new(DummyLlm)]).unwrap());
+        let svc: Arc<dyn AppService> = Arc::new(MockAppService::new());
+        let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+        let app = build_router(auth, llm, svc, web_dir);
+
+        // 1. GET /auth/google -> 302 to Google + Set-Cookie memup_oauth
+        let start_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/auth/google")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(start_resp.status(), StatusCode::FOUND);
+        let loc = start_resp
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(loc.starts_with("https://accounts.google.com/o/oauth2/v2/auth?"));
+        let set_cookie = start_resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(set_cookie.contains("memup_oauth="));
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Lax"));
+        assert!(set_cookie.contains("Secure"));
+
+        // Extract state & cookie pair
+        let oauth_cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+        let oauth_val = extract_cookie(Some(&oauth_cookie_pair), OAUTH_COOKIE_NAME).unwrap();
+        let (state, _verifier) = oauth_val.split_once('.').unwrap();
+
+        // 2. Callback with wrong state -> 302 /login.html?error=invalid_state, no session
+        let bad_state_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/auth/google/callback?code=ok&state=wrong-state")
+                    .header(header::COOKIE, &oauth_cookie_pair)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_state_resp.status(), StatusCode::FOUND);
+        assert_eq!(
+            bad_state_resp.headers().get(header::LOCATION).unwrap(),
+            "/login.html?error=invalid_state"
+        );
+        assert!(store.sessions.lock().await.is_empty());
+
+        // 3. Callback with valid state -> 302 /, creates hashed session, sets memup_session cookie
+        let cb_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/auth/google/callback?code=good&state={state}"))
+                    .header(header::COOKIE, &oauth_cookie_pair)
+                    .header(header::USER_AGENT, "Mozilla/5.0 Test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cb_resp.status(), StatusCode::FOUND);
+        assert_eq!(cb_resp.headers().get(header::LOCATION).unwrap(), "/");
+
+        let set_cookies: Vec<String> = cb_resp
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect();
+        let sess_set = set_cookies
+            .iter()
+            .find(|c| c.starts_with("memup_session="))
+            .expect("memup_session cookie must be set");
+        assert!(sess_set.contains("HttpOnly"));
+        assert!(sess_set.contains("SameSite=Lax"));
+        assert!(sess_set.contains("Secure"));
+        let sess_cookie_pair = sess_set.split(';').next().unwrap().to_string();
+        let raw_token = extract_cookie(Some(&sess_cookie_pair), SESSION_COOKIE_NAME).unwrap();
+
+        // Verify raw token is NOT stored in DB, only its SHA-256 hash
+        let stored_sessions = store.sessions.lock().await.clone();
+        assert_eq!(stored_sessions.len(), 1);
+        assert_ne!(stored_sessions[0].token_hash, raw_token);
+        assert_eq!(stored_sessions[0].token_hash, sha256_hex(&raw_token));
+        let session_id = stored_sessions[0].id.unwrap().to_hex();
+
+        // 4. GET /api/me returns 200 with email & session_id
+        let me_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/me")
+                    .header(header::COOKIE, &sess_cookie_pair)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(me_resp.status(), StatusCode::OK);
+        let me_bytes = axum::body::to_bytes(me_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let me_json: serde_json::Value = serde_json::from_slice(&me_bytes).unwrap();
+        assert_eq!(me_json["email"], "me@gmail.com");
+        assert_eq!(me_json["name"], "Tung");
+        assert_eq!(me_json["session_id"], session_id);
+
+        // 5. CSRF: POST without X-Requested-With -> 403; wrong Origin -> 403
+        let no_csrf = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/sessions/revoke-others")
+                    .header(header::COOKIE, &sess_cookie_pair)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+
+        let bad_origin = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/sessions/revoke-others")
+                    .header(header::COOKIE, &sess_cookie_pair)
+                    .header(CSRF_HEADER_NAME, CSRF_HEADER_VALUE)
+                    .header(header::ORIGIN, "https://evil.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
+
+        // 6. Add a second session, list sessions, revoke others, then delete current session
+        let other_id = ObjectId::new();
+        let now = Utc::now();
+        store.sessions.lock().await.push(Session {
+            id: Some(other_id),
+            token_hash: sha256_hex("other-device-token"),
+            email: "me@gmail.com".to_string(),
+            name: "Tung".to_string(),
+            user_agent: "MobileSafari".to_string(),
+            ip: "198.51.100.2".to_string(),
+            created_at: now - Duration::hours(1),
+            last_seen_at: now - Duration::minutes(10),
+            expires_at: now + Duration::days(30),
+        });
+
+        let list_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sessions")
+                    .header(header::COOKIE, &sess_cookie_pair)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_bytes = axum::body::to_bytes(list_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let list_json: serde_json::Value = serde_json::from_slice(&list_bytes).unwrap();
+        assert_eq!(list_json["items"].as_array().unwrap().len(), 2);
+        assert_eq!(list_json["items"][0]["is_current"], true);
+        assert_eq!(list_json["items"][1]["is_current"], false);
+
+        let revoke_others_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/sessions/revoke-others")
+                    .header(header::COOKIE, &sess_cookie_pair)
+                    .header(CSRF_HEADER_NAME, CSRF_HEADER_VALUE)
+                    .header(header::ORIGIN, "https://memup.onrender.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revoke_others_resp.status(), StatusCode::OK);
+        assert_eq!(store.sessions.lock().await.len(), 1);
+
+        // Delete current session -> old cookie immediately returns 401
+        let del_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/api/sessions/{session_id}"))
+                    .header(header::COOKIE, &sess_cookie_pair)
+                    .header(CSRF_HEADER_NAME, CSRF_HEADER_VALUE)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::OK);
+
+        let after_del = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/me")
+                    .header(header::COOKIE, &sess_cookie_pair)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_del.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn oauth_rejects_unverified_and_disallowed_emails_without_creating_session() {
+        for (email, verified) in [("stranger@gmail.com", true), ("me@gmail.com", false)] {
+            let store = Arc::new(InMemorySessionStore::new());
+            let auth = AuthState {
+                config: test_auth_config(),
+                sessions: store.clone(),
+                oauth: Arc::new(MockGoogleOAuthClient::allowing(email, "User", verified)),
+                rate_limiter: IpRateLimiter::default_auth(),
+            };
+            let llm = Arc::new(LlmRouter::new(vec![Arc::new(DummyLlm)]).unwrap());
+            let svc: Arc<dyn AppService> = Arc::new(MockAppService::new());
+            let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+            let app = build_router(auth, llm, svc, web_dir);
+
+            let cb_resp = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/auth/google/callback?code=good&state=s1")
+                        .header(header::COOKIE, "memup_oauth=s1.v1")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(cb_resp.status(), StatusCode::FOUND);
+            assert_eq!(
+                cb_resp.headers().get(header::LOCATION).unwrap(),
+                "/login.html?error=forbidden"
+            );
+            assert!(
+                store.sessions.lock().await.is_empty(),
+                "must not create session for {email} (verified={verified})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn logout_deletes_session_and_invalidates_cookie_immediately() {
+        let app = test_router();
+
+        // Logout without CSRF header -> 403
+        let bad_logout = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/auth/logout")
+                    .header(header::COOKIE, session_cookie_header())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_logout.status(), StatusCode::FORBIDDEN);
+
+        // Logout with CSRF header -> 200 and clears session
+        let ok_logout = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/auth/logout")
+                    .header(header::COOKIE, session_cookie_header())
+                    .header(CSRF_HEADER_NAME, CSRF_HEADER_VALUE)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_logout.status(), StatusCode::OK);
+        assert!(ok_logout
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=0"));
+
+        // Old cookie is now 401
+        let after = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/me")
+                    .header(header::COOKIE, session_cookie_header())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(after.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
@@ -859,7 +1436,8 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/taxonomy")
-                    .header(header::AUTHORIZATION, auth_header())
+                    .header(header::COOKIE, session_cookie_header())
+                    .header(CSRF_HEADER_NAME, CSRF_HEADER_VALUE)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -878,7 +1456,8 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/patterns")
-                    .header(header::AUTHORIZATION, auth_header())
+                    .header(header::COOKIE, session_cookie_header())
+                    .header(CSRF_HEADER_NAME, CSRF_HEADER_VALUE)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -890,7 +1469,8 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/today/words")
-                    .header(header::AUTHORIZATION, auth_header())
+                    .header(header::COOKIE, session_cookie_header())
+                    .header(CSRF_HEADER_NAME, CSRF_HEADER_VALUE)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -910,7 +1490,8 @@ mod tests {
                 Request::builder()
                     .method(Method::POST)
                     .uri("/api/words")
-                    .header(header::AUTHORIZATION, auth_header())
+                    .header(header::COOKIE, session_cookie_header())
+                    .header(CSRF_HEADER_NAME, CSRF_HEADER_VALUE)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         r#"{"word":"luggage","meaning_vi":"hành lý","cefr":"A2"}"#,
@@ -928,7 +1509,8 @@ mod tests {
                 Request::builder()
                     .method(Method::POST)
                     .uri("/api/words")
-                    .header(header::AUTHORIZATION, auth_header())
+                    .header(header::COOKIE, session_cookie_header())
+                    .header(CSRF_HEADER_NAME, CSRF_HEADER_VALUE)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(r#"{"word":"luggage"}"#))
                     .unwrap(),
@@ -944,7 +1526,8 @@ mod tests {
                 Request::builder()
                     .method(Method::PATCH)
                     .uri("/api/words/507f1f77bcf86cd799439011")
-                    .header(header::AUTHORIZATION, auth_header())
+                    .header(header::COOKIE, session_cookie_header())
+                    .header(CSRF_HEADER_NAME, CSRF_HEADER_VALUE)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(r#"{"status":"skip","cefr":"B2"}"#))
                     .unwrap(),
@@ -960,7 +1543,8 @@ mod tests {
                 Request::builder()
                     .method(Method::PUT)
                     .uri("/api/settings")
-                    .header(header::AUTHORIZATION, auth_header())
+                    .header(header::COOKIE, session_cookie_header())
+                    .header(CSRF_HEADER_NAME, CSRF_HEADER_VALUE)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         r#"{"daily_new_words":50,"target_cefr":"A2","track":"general","focus_topics":[]}"#,
@@ -977,7 +1561,8 @@ mod tests {
                 Request::builder()
                     .method(Method::PUT)
                     .uri("/api/settings")
-                    .header(header::AUTHORIZATION, auth_header())
+                    .header(header::COOKIE, session_cookie_header())
+                    .header(CSRF_HEADER_NAME, CSRF_HEADER_VALUE)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         r#"{"daily_new_words":12,"target_cefr":"A1","track":"general","focus_topics":["food_drink"]}"#,
@@ -999,7 +1584,8 @@ mod tests {
                 Request::builder()
                     .method(Method::POST)
                     .uri("/api/generate")
-                    .header(header::AUTHORIZATION, auth_header())
+                    .header(header::COOKIE, session_cookie_header())
+                    .header(CSRF_HEADER_NAME, CSRF_HEADER_VALUE)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         r#"{"cefr":"A2","track":"general","topic":"food_drink","count":10}"#,
@@ -1015,7 +1601,8 @@ mod tests {
                 Request::builder()
                     .method(Method::POST)
                     .uri("/api/dev/llm-ping")
-                    .header(header::AUTHORIZATION, auth_header())
+                    .header(header::COOKIE, session_cookie_header())
+                    .header(CSRF_HEADER_NAME, CSRF_HEADER_VALUE)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(r#"{"provider":null,"prompt":"hello"}"#))
                     .unwrap(),
@@ -1039,14 +1626,7 @@ mod tests {
             .await
             .unwrap();
 
-        let auth = BasicAuthConfig {
-            user: "me".to_string(),
-            password: "secret".to_string(),
-        };
-        let llm = Arc::new(LlmRouter::new(vec![Arc::new(DummyLlm)]).unwrap());
-        let svc: Arc<dyn AppService> = mock.clone();
-        let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
-        let app = build_router(auth, llm, svc, web_dir);
+        let app = build_test_app_for_svc(mock.clone());
 
         // GET /api/learn/today returns 2 words (invoice ready, unready not ready)
         let learn_resp = app
@@ -1054,7 +1634,8 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/learn/today")
-                    .header(header::AUTHORIZATION, auth_header())
+                    .header(header::COOKIE, session_cookie_header())
+                    .header(CSRF_HEADER_NAME, CSRF_HEADER_VALUE)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1077,7 +1658,8 @@ mod tests {
                 Request::builder()
                     .method(Method::POST)
                     .uri("/api/learn/plant")
-                    .header(header::AUTHORIZATION, auth_header())
+                    .header(header::COOKIE, session_cookie_header())
+                    .header(CSRF_HEADER_NAME, CSRF_HEADER_VALUE)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         r#"{"word_id":"507f1f77bcf86cd799439012","result_id":"r1","mistakes":0}"#,
@@ -1101,7 +1683,8 @@ mod tests {
                     Request::builder()
                         .method(Method::POST)
                         .uri("/api/learn/plant")
-                        .header(header::AUTHORIZATION, auth_header())
+                        .header(header::COOKIE, session_cookie_header())
+                    .header(CSRF_HEADER_NAME, CSRF_HEADER_VALUE)
                         .header(header::CONTENT_TYPE, "application/json")
                         .body(Body::from(
                             r#"{"word_id":"507f1f77bcf86cd799439011","result_id":"r2","mistakes":1}"#,
@@ -1162,21 +1745,15 @@ mod tests {
             );
         }
 
-        let auth = BasicAuthConfig {
-            user: "me".to_string(),
-            password: "secret".to_string(),
-        };
-        let llm = Arc::new(LlmRouter::new(vec![Arc::new(DummyLlm)]).unwrap());
-        let svc: Arc<dyn AppService> = mock.clone();
-        let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
-        let app = build_router(auth, llm, svc, web_dir);
+        let app = build_test_app_for_svc(mock.clone());
 
         let due_resp = app
             .clone()
             .oneshot(
                 Request::builder()
                     .uri("/api/review/due?limit=1")
-                    .header(header::AUTHORIZATION, auth_header())
+                    .header(header::COOKIE, session_cookie_header())
+                    .header(CSRF_HEADER_NAME, CSRF_HEADER_VALUE)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1200,7 +1777,8 @@ mod tests {
                     Request::builder()
                         .method(Method::POST)
                         .uri("/api/review/result")
-                        .header(header::AUTHORIZATION, auth_header())
+                        .header(header::COOKIE, session_cookie_header())
+                    .header(CSRF_HEADER_NAME, CSRF_HEADER_VALUE)
                         .header(header::CONTENT_TYPE, "application/json")
                         .body(Body::from(
                             r#"{"word_id":"507f1f77bcf86cd799439011","result_id":"rev-abc","first_try_correct":true}"#,
@@ -1217,7 +1795,8 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/stats/today")
-                    .header(header::AUTHORIZATION, auth_header())
+                    .header(header::COOKIE, session_cookie_header())
+                    .header(CSRF_HEADER_NAME, CSRF_HEADER_VALUE)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1245,14 +1824,7 @@ mod tests {
             .await
             .unwrap();
 
-        let auth = BasicAuthConfig {
-            user: "me".to_string(),
-            password: "secret".to_string(),
-        };
-        let llm = Arc::new(LlmRouter::new(vec![Arc::new(DummyLlm)]).unwrap());
-        let svc: Arc<dyn AppService> = mock.clone();
-        let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
-        let app = build_router(auth, llm, svc, web_dir);
+        let app = build_test_app_for_svc(mock.clone());
 
         // GET /api/words includes progress summary
         let list_resp = app
@@ -1260,7 +1832,8 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/words")
-                    .header(header::AUTHORIZATION, auth_header())
+                    .header(header::COOKIE, session_cookie_header())
+                    .header(CSRF_HEADER_NAME, CSRF_HEADER_VALUE)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1280,7 +1853,8 @@ mod tests {
                 Request::builder()
                     .method(Method::PUT)
                     .uri("/api/settings")
-                    .header(header::AUTHORIZATION, auth_header())
+                    .header(header::COOKIE, session_cookie_header())
+                    .header(CSRF_HEADER_NAME, CSRF_HEADER_VALUE)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         r#"{"daily_new_words":10,"target_cefr":"A2","track":"general","focus_topics":[],"accent":"au","audio_source":"memrise","daily_review_cap":50,"session_chunk":5}"#,
@@ -1297,7 +1871,8 @@ mod tests {
                 Request::builder()
                     .method(Method::PUT)
                     .uri("/api/settings")
-                    .header(header::AUTHORIZATION, auth_header())
+                    .header(header::COOKIE, session_cookie_header())
+                    .header(CSRF_HEADER_NAME, CSRF_HEADER_VALUE)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         r#"{"daily_new_words":10,"target_cefr":"A2","track":"general","focus_topics":[],"accent":"gb","audio_source":"tts","daily_review_cap":100,"session_chunk":12}"#,
@@ -1315,7 +1890,8 @@ mod tests {
                 Request::builder()
                     .method(Method::POST)
                     .uri("/api/words/507f1f77bcf86cd799439011/reset-progress")
-                    .header(header::AUTHORIZATION, auth_header())
+                    .header(header::COOKIE, session_cookie_header())
+                    .header(CSRF_HEADER_NAME, CSRF_HEADER_VALUE)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1336,7 +1912,8 @@ mod tests {
                 Request::builder()
                     .method(Method::POST)
                     .uri("/api/words/507f1f77bcf86cd799439011/known")
-                    .header(header::AUTHORIZATION, auth_header())
+                    .header(header::COOKIE, session_cookie_header())
+                    .header(CSRF_HEADER_NAME, CSRF_HEADER_VALUE)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1355,7 +1932,8 @@ mod tests {
                 Request::builder()
                     .method(Method::POST)
                     .uri("/api/words/507f1f77bcf86cd799439011/reset-progress")
-                    .header(header::AUTHORIZATION, auth_header())
+                    .header(header::COOKIE, session_cookie_header())
+                    .header(CSRF_HEADER_NAME, CSRF_HEADER_VALUE)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1372,14 +1950,7 @@ mod tests {
     #[tokio::test]
     async fn sprint3_patterns_intents_mistakes_idempotency_settings_and_streak_work() {
         let mock = Arc::new(MockAppService::new());
-        let auth = BasicAuthConfig {
-            user: "me".to_string(),
-            password: "secret".to_string(),
-        };
-        let llm = Arc::new(LlmRouter::new(vec![Arc::new(DummyLlm)]).unwrap());
-        let svc: Arc<dyn AppService> = mock.clone();
-        let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
-        let app = build_router(auth, llm, svc, web_dir);
+        let app = build_test_app_for_svc(mock.clone());
 
         // GET /api/intents returns 7 intents with nested patterns & available_words
         let intents_resp = app
@@ -1387,7 +1958,8 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/intents")
-                    .header(header::AUTHORIZATION, auth_header())
+                    .header(header::COOKIE, session_cookie_header())
+                    .header(CSRF_HEADER_NAME, CSRF_HEADER_VALUE)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1410,7 +1982,8 @@ mod tests {
                     Request::builder()
                         .method(Method::POST)
                         .uri("/api/patterns/plant")
-                        .header(header::AUTHORIZATION, auth_header())
+                        .header(header::COOKIE, session_cookie_header())
+                        .header(CSRF_HEADER_NAME, CSRF_HEADER_VALUE)
                         .header(header::CONTENT_TYPE, "application/json")
                         .body(Body::from(
                             r#"{"pattern_code":"1@1","result_id":"pp-1","mistakes":0}"#,
@@ -1429,7 +2002,8 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/stats/today")
-                    .header(header::AUTHORIZATION, auth_header())
+                    .header(header::COOKIE, session_cookie_header())
+                    .header(CSRF_HEADER_NAME, CSRF_HEADER_VALUE)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1450,7 +2024,8 @@ mod tests {
                     Request::builder()
                         .method(Method::POST)
                         .uri("/api/mistakes")
-                        .header(header::AUTHORIZATION, auth_header())
+                        .header(header::COOKIE, session_cookie_header())
+                    .header(CSRF_HEADER_NAME, CSRF_HEADER_VALUE)
                         .header(header::CONTENT_TYPE, "application/json")
                         .body(Body::from(format!(
                             r#"{{"pattern_code":"{code}","exercise_kind":"compose","user_text":"{txt}","self_graded":true}}"#
@@ -1471,7 +2046,8 @@ mod tests {
                     Request::builder()
                         .method(Method::POST)
                         .uri("/api/patterns/result")
-                        .header(header::AUTHORIZATION, auth_header())
+                        .header(header::COOKIE, session_cookie_header())
+                    .header(CSRF_HEADER_NAME, CSRF_HEADER_VALUE)
                         .header(header::CONTENT_TYPE, "application/json")
                         .body(Body::from(
                             r#"{"pattern_code":"1@1","result_id":"pr-1","first_try_correct":true,"resolves_mistake_ids":["m-1","m-2"]}"#,
@@ -1491,7 +2067,8 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/mistakes?resolved=false")
-                    .header(header::AUTHORIZATION, auth_header())
+                    .header(header::COOKIE, session_cookie_header())
+                    .header(CSRF_HEADER_NAME, CSRF_HEADER_VALUE)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1510,7 +2087,8 @@ mod tests {
                 Request::builder()
                     .method(Method::PUT)
                     .uri("/api/settings")
-                    .header(header::AUTHORIZATION, auth_header())
+                    .header(header::COOKIE, session_cookie_header())
+                    .header(CSRF_HEADER_NAME, CSRF_HEADER_VALUE)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         r#"{"daily_new_words":10,"target_cefr":"A2","track":"general","focus_topics":[],"new_patterns_per_day":5}"#,
@@ -1542,14 +2120,7 @@ mod tests {
             },
         );
 
-        let auth = BasicAuthConfig {
-            user: "me".to_string(),
-            password: "secret".to_string(),
-        };
-        let llm = Arc::new(LlmRouter::new(vec![Arc::new(DummyLlm)]).unwrap());
-        let svc: Arc<dyn AppService> = mock.clone();
-        let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
-        let app = build_router(auth, llm, svc, web_dir);
+        let app = build_test_app_for_svc(mock.clone());
 
         // Create 1 mistake for 1@1
         let mresp = app
@@ -1558,7 +2129,8 @@ mod tests {
                 Request::builder()
                     .method(Method::POST)
                     .uri("/api/mistakes")
-                    .header(header::AUTHORIZATION, auth_header())
+                    .header(header::COOKIE, session_cookie_header())
+                    .header(CSRF_HEADER_NAME, CSRF_HEADER_VALUE)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         r#"{"pattern_code":"1@1","exercise_kind":"compose","user_text":"I needing water","self_graded":true}"#,
@@ -1577,7 +2149,8 @@ mod tests {
                     Request::builder()
                         .method(Method::POST)
                         .uri("/api/patterns/result")
-                        .header(header::AUTHORIZATION, auth_header())
+                        .header(header::COOKIE, session_cookie_header())
+                    .header(CSRF_HEADER_NAME, CSRF_HEADER_VALUE)
                         .header(header::CONTENT_TYPE, "application/json")
                         .body(Body::from(
                             r#"{"pattern_code":"1@1","result_id":"res-only-1","first_try_correct":true,"resolves_mistake_ids":["m-1"],"resolve_only":true}"#,
@@ -1601,7 +2174,8 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/stats/today")
-                    .header(header::AUTHORIZATION, auth_header())
+                    .header(header::COOKIE, session_cookie_header())
+                    .header(CSRF_HEADER_NAME, CSRF_HEADER_VALUE)
                     .body(Body::empty())
                     .unwrap(),
             )

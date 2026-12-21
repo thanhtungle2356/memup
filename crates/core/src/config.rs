@@ -41,8 +41,6 @@ pub struct ProviderCredentials {
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub port: u16,
-    pub app_user: String,
-    pub app_password: String,
     pub google_client_id: String,
     pub google_client_secret: String,
     pub app_base_url: String,
@@ -169,9 +167,6 @@ impl AppConfig {
             None => 8080,
         };
 
-        let app_user = get("APP_USER").unwrap_or_else(|| "me".to_string());
-        let app_password = get("APP_PASSWORD").unwrap_or_default();
-
         let google_client_id = match get("GOOGLE_CLIENT_ID") {
             Some(v) => v,
             None if req.require_auth => return Err(ConfigError::Missing("GOOGLE_CLIENT_ID")),
@@ -276,8 +271,6 @@ impl AppConfig {
 
         Ok(Self {
             port,
-            app_user,
-            app_password,
             google_client_id,
             google_client_secret,
             app_base_url,

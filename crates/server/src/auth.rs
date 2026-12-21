@@ -2,9 +2,9 @@ use crate::error::ApiError;
 use async_trait::async_trait;
 use axum::{
     extract::{Request, State},
-    http::{header, HeaderMap},
+    http::{header, HeaderMap, Method, StatusCode},
     middleware::Next,
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use bson::{doc, oid::ObjectId};
@@ -549,57 +549,97 @@ impl GoogleOAuthClient for HttpGoogleOAuthClient {
     }
 }
 
-// Legacy BasicAuth kept temporarily until TA.3 switches router & main.rs to session middleware.
-#[derive(Debug, Clone)]
-pub struct BasicAuthConfig {
-    pub user: String,
-    pub password: String,
+#[derive(Clone)]
+pub struct AuthState {
+    pub config: AuthConfig,
+    pub sessions: Arc<dyn SessionStore>,
+    pub oauth: Arc<dyn GoogleOAuthClient>,
+    pub rate_limiter: IpRateLimiter,
 }
 
-impl BasicAuthConfig {
-    pub fn verify_header(&self, header_value: Option<&str>) -> bool {
-        let Some(raw) = header_value else {
-            return false;
-        };
-        let Some(encoded) = raw
-            .strip_prefix("Basic ")
-            .or_else(|| raw.strip_prefix("basic "))
-        else {
-            return false;
-        };
-        let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(encoded.trim()) else {
-            return false;
-        };
-        let Ok(pair) = String::from_utf8(decoded) else {
-            return false;
-        };
-        let Some((user, pass)) = pair.split_once(':') else {
-            return false;
-        };
+#[derive(Debug, Clone)]
+pub struct CurrentSession {
+    pub id: ObjectId,
+    pub token_hash: String,
+    pub email: String,
+    pub name: String,
+}
 
-        let user_ok = constant_time_str_eq(user, &self.user);
-        let pass_ok = constant_time_str_eq(pass, &self.password);
-        user_ok && pass_ok
+pub const LAST_SEEN_TOUCH_INTERVAL_SECS: i64 = 300;
+
+pub async fn session_auth_middleware(
+    State(auth): State<AuthState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let cookie_header = req
+        .headers()
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok());
+
+    if let Some(raw_token) = extract_cookie(cookie_header, SESSION_COOKIE_NAME) {
+        let token_hash = sha256_hex(&raw_token);
+        let now = Utc::now();
+        match auth
+            .sessions
+            .find_active_by_token_hash(&token_hash, now)
+            .await
+        {
+            Ok(Some(session)) => {
+                if let Some(id) = session.id {
+                    if (now - session.last_seen_at).num_seconds() >= LAST_SEEN_TOUCH_INTERVAL_SECS {
+                        if let Err(err) = auth.sessions.touch_last_seen(id, now).await {
+                            tracing::warn!(?err, "failed to update session last_seen_at");
+                        }
+                    }
+                    req.extensions_mut().insert(CurrentSession {
+                        id,
+                        token_hash: session.token_hash,
+                        email: session.email,
+                        name: session.name,
+                    });
+                    return next.run(req).await;
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::error!(?err, "session lookup failed");
+                if req.uri().path().starts_with("/api/") {
+                    return err.into_response();
+                }
+            }
+        }
+    }
+
+    if req.uri().path().starts_with("/api/") {
+        ApiError::Unauthorized("authentication required".to_string()).into_response()
+    } else {
+        (StatusCode::FOUND, [(header::LOCATION, "/login.html")]).into_response()
     }
 }
 
-pub async fn basic_auth_middleware(
-    State(auth): State<BasicAuthConfig>,
+pub async fn csrf_middleware(
+    State(auth): State<AuthState>,
     req: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    let header_val = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok());
-
-    if auth.verify_header(header_val) {
-        Ok(next.run(req).await)
-    } else {
-        Err(ApiError::Unauthorized(
-            "invalid or missing credentials".to_string(),
-        ))
+    if matches!(
+        *req.method(),
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    ) {
+        let xrw = req
+            .headers()
+            .get(CSRF_HEADER_NAME)
+            .and_then(|v| v.to_str().ok());
+        let origin = req
+            .headers()
+            .get(header::ORIGIN)
+            .and_then(|v| v.to_str().ok());
+        if !verify_csrf_headers(xrw, origin, &auth.config.app_base_url) {
+            return Err(ApiError::Forbidden("CSRF validation failed".to_string()));
+        }
     }
+    Ok(next.run(req).await)
 }
 
 #[cfg(test)]

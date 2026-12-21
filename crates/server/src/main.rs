@@ -4,7 +4,7 @@ use memup_core::{
     seed::patterns::ensure_patterns_seeded,
 };
 use server::{
-    auth::BasicAuthConfig,
+    auth::{AuthConfig, AuthState, HttpGoogleOAuthClient, IpRateLimiter, MongoSessionStore},
     build_router,
     service::{AppService, MongoAppService},
 };
@@ -28,22 +28,33 @@ async fn main() -> Result<()> {
     let llm = Arc::new(LlmRouter::from_config(&cfg)?);
     let default_settings = AppSettings::from_config_defaults(&cfg);
     let svc: Arc<dyn AppService> = Arc::new(MongoAppService::new(
-        database,
+        database.clone(),
         llm.clone(),
         cfg.app_timezone,
         default_settings,
     ));
 
-    let auth = BasicAuthConfig {
-        user: cfg.app_user.clone(),
-        password: cfg.app_password.clone(),
+    let auth_cfg = AuthConfig::from_app_config(&cfg);
+    let auth = AuthState {
+        sessions: Arc::new(MongoSessionStore::new(database)),
+        oauth: Arc::new(HttpGoogleOAuthClient::new(
+            auth_cfg.google_client_id.clone(),
+            auth_cfg.google_client_secret.clone(),
+        )),
+        rate_limiter: IpRateLimiter::default_auth(),
+        config: auth_cfg,
     };
+
     let web_dir = PathBuf::from("web");
     let app = build_router(auth, llm, svc, web_dir);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], cfg.port));
     info!(%addr, "memup server listening");
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
