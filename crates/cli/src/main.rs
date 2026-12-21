@@ -77,8 +77,11 @@ async fn main() -> Result<()> {
             let cfg = AppConfig::from_env_cli(false)?;
             let database = db::connect(&cfg).await?;
             db::ensure_indexes(&database).await?;
-            let count = seed_patterns(&database).await?;
-            println!("Seeded {count} patterns.");
+            let report = seed_patterns(&database).await?;
+            println!(
+                "Seeded {} intents, {} patterns, and {} seed sentences.",
+                report.intents, report.patterns, report.sentences
+            );
         }
         Commands::ImportPrepedu { url, file, dry_run } => {
             let html = match file {

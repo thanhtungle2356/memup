@@ -3,6 +3,11 @@ use serde::{Deserialize, Serialize};
 
 pub const APP_SETTINGS_ID: &str = "app";
 
+pub const DEFAULT_NEW_PATTERNS_PER_DAY: u32 = 1;
+pub const DEFAULT_PATTERN_SESSION_SIZE: u32 = 10;
+pub const DEFAULT_AI_GRADING_DAILY_CAP: u32 = 60;
+pub const DEFAULT_MIN_WORDS_PER_NEW_PATTERN: u32 = 3;
+
 pub fn default_accent() -> String {
     "us".to_string()
 }
@@ -17,6 +22,22 @@ pub fn default_daily_review_cap() -> u32 {
 
 pub fn default_session_chunk() -> u32 {
     5
+}
+
+pub fn default_new_patterns_per_day() -> u32 {
+    DEFAULT_NEW_PATTERNS_PER_DAY
+}
+
+pub fn default_pattern_session_size() -> u32 {
+    DEFAULT_PATTERN_SESSION_SIZE
+}
+
+pub fn default_ai_grading_daily_cap() -> u32 {
+    DEFAULT_AI_GRADING_DAILY_CAP
+}
+
+pub fn default_min_words_per_new_pattern() -> u32 {
+    DEFAULT_MIN_WORDS_PER_NEW_PATTERN
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +57,14 @@ pub struct AppSettings {
     pub daily_review_cap: u32,
     #[serde(default = "default_session_chunk")]
     pub session_chunk: u32,
+    #[serde(default = "default_new_patterns_per_day")]
+    pub new_patterns_per_day: u32,
+    #[serde(default = "default_pattern_session_size")]
+    pub pattern_session_size: u32,
+    #[serde(default = "default_ai_grading_daily_cap")]
+    pub ai_grading_daily_cap: u32,
+    #[serde(default = "default_min_words_per_new_pattern")]
+    pub min_words_per_new_pattern: u32,
 }
 
 impl AppSettings {
@@ -50,6 +79,10 @@ impl AppSettings {
             audio_source: default_audio_source(),
             daily_review_cap: default_daily_review_cap(),
             session_chunk: default_session_chunk(),
+            new_patterns_per_day: default_new_patterns_per_day(),
+            pattern_session_size: default_pattern_session_size(),
+            ai_grading_daily_cap: default_ai_grading_daily_cap(),
+            min_words_per_new_pattern: default_min_words_per_new_pattern(),
         }
     }
 }
@@ -59,7 +92,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sprint1_settings_document_deserializes_with_sprint2_defaults() {
+    fn sprint1_settings_document_deserializes_with_sprint2_and_sprint3_defaults() {
         let sprint1_json = r#"{
             "_id": "app",
             "daily_new_words": 10,
@@ -78,5 +111,9 @@ mod tests {
         assert_eq!(parsed.audio_source, "memrise");
         assert_eq!(parsed.daily_review_cap, 50);
         assert_eq!(parsed.session_chunk, 5);
+        assert_eq!(parsed.new_patterns_per_day, 1);
+        assert_eq!(parsed.pattern_session_size, 10);
+        assert_eq!(parsed.ai_grading_daily_cap, 60);
+        assert_eq!(parsed.min_words_per_new_pattern, 3);
     }
 }

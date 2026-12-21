@@ -1,5 +1,8 @@
 use crate::config::AppConfig;
-use crate::models::{AppSettings, DailyBatch, DailyStats, Pattern, Progress, Word};
+use crate::models::{
+    AppSettings, DailyBatch, DailyStats, Intent, Mistake, Pattern, PatternProgress, Progress,
+    Sentence, Word,
+};
 use bson::doc;
 use mongodb::{options::IndexOptions, Client, Collection, Database, IndexModel};
 use thiserror::Error;
@@ -7,6 +10,10 @@ use tracing::info;
 
 pub const COLL_WORDS: &str = "words";
 pub const COLL_PATTERNS: &str = "patterns";
+pub const COLL_INTENTS: &str = "intents";
+pub const COLL_SENTENCES: &str = "sentences";
+pub const COLL_PATTERN_PROGRESS: &str = "pattern_progress";
+pub const COLL_MISTAKES: &str = "mistakes";
 pub const COLL_DAILY_BATCHES: &str = "daily_batches";
 pub const COLL_SETTINGS: &str = "settings";
 pub const COLL_PROGRESS: &str = "progress";
@@ -32,6 +39,22 @@ pub fn words_collection(db: &Database) -> Collection<Word> {
 
 pub fn patterns_collection(db: &Database) -> Collection<Pattern> {
     db.collection(COLL_PATTERNS)
+}
+
+pub fn intents_collection(db: &Database) -> Collection<Intent> {
+    db.collection(COLL_INTENTS)
+}
+
+pub fn sentences_collection(db: &Database) -> Collection<Sentence> {
+    db.collection(COLL_SENTENCES)
+}
+
+pub fn pattern_progress_collection(db: &Database) -> Collection<PatternProgress> {
+    db.collection(COLL_PATTERN_PROGRESS)
+}
+
+pub fn mistakes_collection(db: &Database) -> Collection<Mistake> {
+    db.collection(COLL_MISTAKES)
 }
 
 pub fn daily_batches_collection(db: &Database) -> Collection<DailyBatch> {
@@ -74,6 +97,47 @@ pub fn pattern_index_models() -> Vec<IndexModel> {
         .build()]
 }
 
+pub fn intent_index_models() -> Vec<IndexModel> {
+    vec![IndexModel::builder()
+        .keys(doc! { "code": 1 })
+        .options(IndexOptions::builder().unique(true).build())
+        .build()]
+}
+
+pub fn sentence_index_models() -> Vec<IndexModel> {
+    vec![
+        IndexModel::builder()
+            .keys(doc! { "en_key": 1 })
+            .options(IndexOptions::builder().unique(true).build())
+            .build(),
+        IndexModel::builder()
+            .keys(doc! { "pattern_code": 1, "target_word_id": 1 })
+            .build(),
+        IndexModel::builder().keys(doc! { "intent": 1 }).build(),
+    ]
+}
+
+pub fn pattern_progress_index_models() -> Vec<IndexModel> {
+    vec![
+        IndexModel::builder()
+            .keys(doc! { "pattern_code": 1 })
+            .options(IndexOptions::builder().unique(true).build())
+            .build(),
+        IndexModel::builder().keys(doc! { "due_at": 1 }).build(),
+    ]
+}
+
+pub fn mistake_index_models() -> Vec<IndexModel> {
+    vec![
+        IndexModel::builder()
+            .keys(doc! { "resolved_at": 1, "created_at": 1 })
+            .build(),
+        IndexModel::builder()
+            .keys(doc! { "pattern_code": 1, "word_id": 1 })
+            .build(),
+    ]
+}
+
 pub fn daily_batch_index_models() -> Vec<IndexModel> {
     vec![IndexModel::builder()
         .keys(doc! { "date": 1 })
@@ -105,6 +169,18 @@ pub async fn ensure_indexes(db: &Database) -> Result<(), DbError> {
         .await?;
     patterns_collection(db)
         .create_indexes(pattern_index_models())
+        .await?;
+    intents_collection(db)
+        .create_indexes(intent_index_models())
+        .await?;
+    sentences_collection(db)
+        .create_indexes(sentence_index_models())
+        .await?;
+    pattern_progress_collection(db)
+        .create_indexes(pattern_progress_index_models())
+        .await?;
+    mistakes_collection(db)
+        .create_indexes(mistake_index_models())
         .await?;
     daily_batches_collection(db)
         .create_indexes(daily_batch_index_models())
@@ -164,5 +240,40 @@ mod tests {
         assert_eq!(s.len(), 1);
         assert_eq!(s[0].keys, doc! { "date": 1 });
         assert_eq!(s[0].options.as_ref().and_then(|o| o.unique), Some(true));
+    }
+
+    #[test]
+    fn sprint3_indexes_match_spec() {
+        let intents = intent_index_models();
+        assert_eq!(intents.len(), 1);
+        assert_eq!(intents[0].keys, doc! { "code": 1 });
+        assert_eq!(
+            intents[0].options.as_ref().and_then(|o| o.unique),
+            Some(true)
+        );
+
+        let sentences = sentence_index_models();
+        assert_eq!(sentences.len(), 3);
+        assert_eq!(sentences[0].keys, doc! { "en_key": 1 });
+        assert_eq!(
+            sentences[0].options.as_ref().and_then(|o| o.unique),
+            Some(true)
+        );
+        assert_eq!(
+            sentences[1].keys,
+            doc! { "pattern_code": 1, "target_word_id": 1 }
+        );
+        assert_eq!(sentences[2].keys, doc! { "intent": 1 });
+
+        let pp = pattern_progress_index_models();
+        assert_eq!(pp.len(), 2);
+        assert_eq!(pp[0].keys, doc! { "pattern_code": 1 });
+        assert_eq!(pp[0].options.as_ref().and_then(|o| o.unique), Some(true));
+        assert_eq!(pp[1].keys, doc! { "due_at": 1 });
+
+        let m = mistake_index_models();
+        assert_eq!(m.len(), 2);
+        assert_eq!(m[0].keys, doc! { "resolved_at": 1, "created_at": 1 });
+        assert_eq!(m[1].keys, doc! { "pattern_code": 1, "word_id": 1 });
     }
 }

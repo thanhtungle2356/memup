@@ -1166,6 +1166,11 @@ impl AppService for MongoAppService {
 
     async fn put_settings(&self, req: SettingsPayload) -> Result<SettingsPayload, ApiError> {
         let validated = validate_settings_payload(req)?;
+        let existing = settings_collection(&self.db)
+            .find_one(doc! { "_id": APP_SETTINGS_ID })
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?
+            .unwrap_or_else(|| self.default_settings.clone());
         let doc_val = AppSettings {
             id: APP_SETTINGS_ID.to_string(),
             daily_new_words: validated.daily_new_words,
@@ -1176,6 +1181,10 @@ impl AppService for MongoAppService {
             audio_source: validated.audio_source.clone(),
             daily_review_cap: validated.daily_review_cap,
             session_chunk: validated.session_chunk,
+            new_patterns_per_day: existing.new_patterns_per_day,
+            pattern_session_size: existing.pattern_session_size,
+            ai_grading_daily_cap: existing.ai_grading_daily_cap,
+            min_words_per_new_pattern: existing.min_words_per_new_pattern,
         };
         let opts = ReplaceOptions::builder().upsert(true).build();
         settings_collection(&self.db)

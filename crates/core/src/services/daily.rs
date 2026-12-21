@@ -373,6 +373,10 @@ mod tests {
             audio_source: "memrise".to_string(),
             daily_review_cap: 50,
             session_chunk: 5,
+            new_patterns_per_day: 1,
+            pattern_session_size: 10,
+            ai_grading_daily_cap: 60,
+            min_words_per_new_pattern: 3,
         }
     }
 

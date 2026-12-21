@@ -1,13 +1,21 @@
 pub mod daily_batch;
 pub mod daily_stats;
+pub mod intent;
+pub mod mistake;
 pub mod pattern;
+pub mod pattern_progress;
 pub mod progress;
+pub mod sentence;
 pub mod settings;
 pub mod word;
 
 pub use daily_batch::DailyBatch;
 pub use daily_stats::DailyStats;
-pub use pattern::Pattern;
+pub use intent::Intent;
+pub use mistake::{filter_error_tags, is_valid_error_tag, Mistake, ERROR_TAGS};
+pub use pattern::{Pattern, Register};
+pub use pattern_progress::PatternProgress;
 pub use progress::Progress;
+pub use sentence::{Sentence, SentenceSource};
 pub use settings::AppSettings;
 pub use word::{CefrSource, ExampleSentence, MemriseMeta, Word, WordSource, WordStatus};
