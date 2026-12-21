@@ -1047,6 +1047,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
 
         let css_resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/app.css")
@@ -1056,6 +1057,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(css_resp.status(), StatusCode::OK);
+
+        let login_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/login.html")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login_resp.status(), StatusCode::OK);
     }
 
     #[tokio::test]
